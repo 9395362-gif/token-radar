@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Token Radar — Calibrated Pre-Token Launch Board</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <a class="skip-link" href="#board-main">Skip to radar board</a>
+
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 36 36" width="32" height="32" aria-hidden="true">
+          <circle cx="18" cy="18" r="16" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.2"/>
+          <circle cx="18" cy="18" r="10.5" fill="none" stroke="currentColor" stroke-opacity="0.34" stroke-width="1.2"/>
+          <circle cx="18" cy="18" r="5" fill="none" stroke="currentColor" stroke-opacity="0.48" stroke-width="1.2"/>
+          <line x1="18" y1="2" x2="18" y2="34" stroke="currentColor" stroke-opacity="0.16" stroke-width="1"/>
+          <line x1="2" y1="18" x2="34" y2="18" stroke="currentColor" stroke-opacity="0.16" stroke-width="1"/>
+          <path d="M18 18 L29.5 8.5 A15 15 0 0 1 33 18 Z" fill="var(--accent)" fill-opacity="0.26"/>
+          <line x1="18" y1="18" x2="29.5" y2="8.5" stroke="var(--accent)" stroke-width="1.8" stroke-linecap="round"/>
+          <circle cx="18" cy="18" r="2.4" fill="var(--accent)"/>
+          <circle cx="25.5" cy="12" r="2.1" fill="var(--accent-bright)"/>
+        </svg>
+        <div class="brand-copy">
+          <div class="brand-row">
+            <h1>Token Radar</h1>
+            <span class="version-pill" id="meta-version">calibrated-2</span>
+          </div>
+          <p class="tagline">Pre-token DeFi protocols ranked by empirically calibrated implied value</p>
+        </div>
+      </div>
+
+      <div class="topbar-meta" aria-label="Snapshot metadata">
+        <div class="meta-chip"><span class="meta-label">Snapshot</span><strong class="num" id="meta-asof">--</strong></div>
+        <div class="meta-chip"><span class="meta-label">Watchlist Floor</span><strong class="num" id="meta-floor">--</strong></div>
+        <div class="meta-chip meta-claim"><span class="claim-dot" aria-hidden="true"></span><span>Entry valuation claim &middot; not a launch prediction</span></div>
+      </div>
+    </header>
+
+    <section class="kpi-strip" id="kpi-strip" aria-label="Radar summary metrics"></section>
+
+    <section class="toolbar" aria-label="Board view and filters">
+      <div class="view-switch" role="group" aria-label="Protocol universe">
+        <button type="button" class="view-btn" id="btn-view-pre" data-view="pre-token" aria-pressed="true">
+          <span>Pre-Token Radar</span><span class="view-count num" id="count-pre">0</span>
+        </button>
+        <button type="button" class="view-btn" id="btn-view-live" data-view="live" aria-pressed="false">
+          <span>Live Tokens</span><span class="view-count num" id="count-live">0</span>
+        </button>
+      </div>
+
+      <div class="filters">
+        <label class="control search-control">
+          <span class="control-label">Search</span>
+          <input type="search" id="filter-search" placeholder="Protocol, slug, chain..." autocomplete="off" spellcheck="false">
+        </label>
+        <label class="control">
+          <span class="control-label">Category</span>
+          <select id="filter-category"></select>
+        </label>
+        <label class="control">
+          <span class="control-label">Chain</span>
+          <select id="filter-chain"></select>
+        </label>
+        <button type="button" class="toggle-btn" id="filter-watchlist" aria-pressed="false">
+          <span class="toggle-indicator" aria-hidden="true"></span>
+          <span>Watchlist only</span>
+          <span class="toggle-count num" id="count-watchlist">0</span>
+        </button>
+        <button type="button" class="reset-btn" id="filter-reset" hidden>Reset</button>
+      </div>
+
+      <div class="toolbar-status num" id="result-status" aria-live="polite"></div>
+    </section>
+
+    <main class="workspace" id="board-main" tabindex="-1">
+      <section class="board-panel" aria-label="Protocol rankings table">
+        <div class="live-banner" id="live-banner" hidden>
+          <span class="live-dot" aria-hidden="true"></span>
+          <span><strong>Live-Token Reference Set:</strong> 24 non-CEX protocols whose tokens already trade, shown with their recorded market capitalizations for calibration context. Never ranked on the pre-token radar.</span>
+        </div>
+        <div class="active-filter-bar" id="active-filter-bar" hidden></div>
+        <div class="table-wrap">
+          <table class="radar-table" id="radar-table">
+            <thead id="table-head"></thead>
+            <tbody id="table-body"></tbody>
+          </table>
+        </div>
+        <div class="empty-state" id="empty-state" hidden>
+          <p class="empty-title">No protocols match the current filters.</p>
+          <p class="empty-sub">Clear search text or broaden category, chain, or watchlist constraints.</p>
+          <button type="button" class="action-btn" id="empty-reset">Reset all filters</button>
+        </div>
+      </section>
+
+      <aside class="model-panel" id="model-panel" aria-label="Valuation model and calibration"></aside>
+    </main>
+
+    <footer class="foot">
+      <p>
+        <strong>Methodology Notice:</strong> A listed protocol <em>records no token</em> in the sealed DefiLlama snapshot (no recorded market cap, ticker, or CoinGecko ID); that record is not proof that no token exists. Implied value is this entry's own model claim from TVL, 7-day growth, protocol age, and live-comparable multiples — never a prediction of whether or when a token is issued.
+      </p>
+      <p class="num foot-source" id="foot-source"></p>
+    </footer>
+  </div>
+
+  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+  <aside class="detail-drawer" id="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
+    <div class="drawer-inner" id="drawer-content"></div>
+  </aside>
+
+  <script src="../data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
