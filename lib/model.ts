@@ -9,6 +9,10 @@
 //      - Tier 2 (sibling):  sparse categories (<5 live comparables) pool with semantically sibling
 //                           categories matched by keyword stem and use that pooled median if n>=5.
 //      - Tier 3 (global):   remaining sparse categories fall back to the global live median.
+//      - Estimator choice (5-fold CV backtest, n=119): median is kept over trimmed means.
+//        10% trimmed mean failed severely (MdAPE 233.77%, bias +233.77%, global 0.5715x vs 0.246x);
+//        25% trimmed mean (IQM) introduced +40.92% upward bias, worse hit rates (6.72%/14.29% vs
+//        10.92%/19.33%), and lost 3 of 5 folds to median (5 of 5 without adjustments).
 //
 //   2. Implied value:
 //        growth_pct          = clamp(change_7d ?? 0, -60, 120)
@@ -98,6 +102,20 @@ export interface ProtocolValuation {
   age_days: number | null;
 }
 
+/** Empirical 5-fold cross-validation backtest summary over live non-CEX comparables. */
+export interface BacktestSummary {
+  estimator: 'median';
+  n: number;
+  folds: number;
+  mdape_pct: number;
+  mean_ape_pct: number;
+  median_bias_pct: number;
+  within_25_pct: number;
+  within_50_pct: number;
+  spearman: number;
+  per_fold_mdape: number[];
+}
+
 /** One ranked row written to /output/board.json. */
 export interface BoardRow {
   rank: number;
@@ -115,6 +133,7 @@ export interface BoardRow {
   is_watchlist: boolean;
   age_days: number | null;
   implied_value_usd: number;
+  derivation: string;
   model: {
     base_multiple: number;
     multiple_source: MultipleSource;
@@ -142,6 +161,7 @@ export interface RadarRow {
   is_watchlist: boolean;
   age_days: number | null;
   implied_value_usd: number;
+  derivation: string;
   base_multiple: number;
   multiple_source: MultipleSource;
   multiple_group: string | null;
@@ -171,6 +191,7 @@ export interface RadarData {
   floor_usd: number;
   model: ModelConfig;
   calibration: Calibration;
+  backtest: BacktestSummary;
   model_version: string;
   watchlist_size: number;
   board_size: number;
@@ -188,9 +209,10 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'calibrated-3';
+export const MODEL_VERSION = 'calibrated-4';
 export const MIN_CATEGORY_COMPARABLES = 5;
 export const LIVE_ROWS = 24;
+export const BACKTEST_FOLDS = 5;
 
 /** Semantic sibling-category families grouped by lowercase keyword stem for sparse categories. */
 const SIBLING_FAMILIES: readonly { label: string; pattern: RegExp }[] = [
@@ -433,6 +455,155 @@ export function scoreProtocol(protocol: SnapshotProtocol, asOf: string, model: M
   };
 }
 
+const USD_WHOLE = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+
+/** Format an explicit per-row valuation equation string matching the dashboard breakdown. */
+export function formatDerivation(tvlUsd: number, valuation: ProtocolValuation): string {
+  return (
+    `${USD_WHOLE.format(Math.round(tvlUsd))} × ${valuation.base_multiple.toFixed(4)} × ` +
+    `${round4(valuation.growth_multiplier).toFixed(4)} × ${round4(valuation.maturity_multiplier).toFixed(4)} = ` +
+    `${USD_WHOLE.format(valuation.implied_value_usd)}`
+  );
+}
+
+/** Arithmetic mean of a non-empty list of finite numbers. */
+function mean(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  let sum = 0;
+  for (const v of values) sum += v;
+  return sum / values.length;
+}
+
+/** Assign 1-based average ranks (midranks) with exact tie handling. */
+function averageRanks(values: readonly number[]): number[] {
+  const n = values.length;
+  const indexed = values.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v || a.i - b.i);
+  const ranks = new Array<number>(n);
+  let i = 0;
+  while (i < n) {
+    let j = i;
+    while (j + 1 < n && indexed[j + 1]!.v === indexed[i]!.v) j++;
+    const avgRank = (i + j) / 2 + 1;
+    for (let k = i; k <= j; k++) ranks[indexed[k]!.i] = avgRank;
+    i = j + 1;
+  }
+  return ranks;
+}
+
+/** Spearman rank correlation rho between two equal-length arrays (Pearson on midranks). */
+export function spearmanCorrelation(xs: readonly number[], ys: readonly number[]): number {
+  const n = xs.length;
+  if (n < 2 || ys.length !== n) return 0;
+  const rx = averageRanks(xs);
+  const ry = averageRanks(ys);
+  const mx = mean(rx);
+  const my = mean(ry);
+  let num = 0;
+  let dx2 = 0;
+  let dy2 = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = rx[i]! - mx;
+    const dy = ry[i]! - my;
+    num += dx * dy;
+    dx2 += dx * dx;
+    dy2 += dy * dy;
+  }
+  const denom = Math.sqrt(dx2 * dy2);
+  return denom === 0 ? 0 : num / denom;
+}
+
+/**
+ * Deterministic 5-fold cross-validation backtest (fold = index % 5 in slug code-unit order)
+ * over all live non-CEX comparables (mcap_usd > 0, tvl_usd > 0, category != 'CEX'), reusing
+ * calibrateMultiples, buildModelConfig, and scoreProtocol on held-out folds.
+ */
+export function backtestCalibration(snapshot: Snapshot, foldsCount: number = BACKTEST_FOLDS): BacktestSummary {
+  const comparables = snapshot.protocols
+    .filter(
+      (p) =>
+        p.category !== 'CEX' &&
+        p.mcap_usd !== null &&
+        Number.isFinite(p.mcap_usd) &&
+        p.mcap_usd > 0 &&
+        Number.isFinite(p.tvl_usd) &&
+        p.tvl_usd > 0,
+    )
+    .sort((a, b) => compareCodeUnits(a.slug, b.slug));
+
+  const n = comparables.length;
+  if (n < foldsCount) {
+    return {
+      estimator: 'median',
+      n,
+      folds: foldsCount,
+      mdape_pct: 0,
+      mean_ape_pct: 0,
+      median_bias_pct: 0,
+      within_25_pct: 0,
+      within_50_pct: 0,
+      spearman: 0,
+      per_fold_mdape: [],
+    };
+  }
+
+  const folds: SnapshotProtocol[][] = Array.from({ length: foldsCount }, () => []);
+  for (let i = 0; i < n; i++) {
+    folds[i % foldsCount]!.push(comparables[i]!);
+  }
+
+  const allPreds: number[] = [];
+  const allActuals: number[] = [];
+  const allSignedPct: number[] = [];
+  const allAbsPct: number[] = [];
+  const perFoldMdape: number[] = [];
+
+  for (let f = 0; f < foldsCount; f++) {
+    const testSet = folds[f]!;
+    const trainSet: SnapshotProtocol[] = [];
+    for (let j = 0; j < foldsCount; j++) {
+      if (j !== f) trainSet.push(...folds[j]!);
+    }
+
+    const cal = calibrateMultiples({ ...snapshot, protocols: trainSet }, MIN_CATEGORY_COMPARABLES);
+    const model = buildModelConfig(cal);
+    const foldAbsPct: number[] = [];
+
+    for (const p of testSet) {
+      const actual = p.mcap_usd!;
+      const val = scoreProtocol(p, snapshot.as_of, model);
+      const signedPct = ((val.implied_value_usd - actual) / actual) * 100;
+      const absPct = Math.abs(signedPct);
+      allPreds.push(val.implied_value_usd);
+      allActuals.push(actual);
+      allSignedPct.push(signedPct);
+      allAbsPct.push(absPct);
+      foldAbsPct.push(absPct);
+    }
+
+    perFoldMdape.push(round4(median(foldAbsPct)));
+  }
+
+  let within25 = 0;
+  let within50 = 0;
+  for (const a of allAbsPct) {
+    if (a <= 25) within25++;
+    if (a <= 50) within50++;
+  }
+
+  return {
+    estimator: 'median',
+    n,
+    folds: foldsCount,
+    mdape_pct: round4(median(allAbsPct)),
+    mean_ape_pct: round4(mean(allAbsPct)),
+    median_bias_pct: round4(median(allSignedPct)),
+    within_25_pct: round4((within25 / n) * 100),
+    within_50_pct: round4((within50 / n) * 100),
+    spearman: round4(spearmanCorrelation(allPreds, allActuals)),
+    per_fold_mdape: perFoldMdape,
+  };
+}
+
 // ---------------------------------------------------------------- farm plan derivation
 
 /** Primary chain listed by DefiLlama, or a neutral phrase if none is listed. */
@@ -446,15 +617,15 @@ function secondaryChain(p: SnapshotProtocol): string | null {
 }
 
 /** Rough gas tier by chain so cost estimates match execution reality. */
-function gasProfile(chain: string): { setup: string; weekly: string; buffer: string } {
+function gasProfile(chain: string): { setup: string; weekly: string; buffer: string; totalGas: string } {
   const c = chain.toLowerCase();
   if (c === 'ethereum') {
-    return { setup: '$8-$15 in ETH gas', weekly: '$3-$6 in ETH gas per week', buffer: '$25 in ETH for gas' };
+    return { setup: '$8-$15 in ETH gas', weekly: '$3-$6 in ETH gas per week', buffer: '$25 in ETH for gas', totalGas: '$25 ETH' };
   }
   if (c === 'bitcoin') {
-    return { setup: '$4-$10 in BTC network fees', weekly: '$2-$5 in BTC network fees per week', buffer: '$15 in BTC for fees' };
+    return { setup: '$4-$10 in BTC network fees', weekly: '$2-$5 in BTC network fees per week', buffer: '$15 in BTC for fees', totalGas: '$15 BTC' };
   }
-  return { setup: '$0.50-$2 in native gas', weekly: '$0.25-$1 in native gas per week', buffer: '$5 in native gas' };
+  return { setup: '$0.50-$2 in native gas', weekly: '$0.25-$1 in native gas per week', buffer: '$5 in native gas', totalGas: '$5' };
 }
 
 /** Recommended qualifying capital sized by the protocol's TVL band. */
@@ -832,49 +1003,122 @@ export function formatFarmStep(step: FarmStep): string {
 }
 
 /**
- * Derive 6 concrete, category-specific farm steps for a pre-token protocol solely from its
- * snapshot fields (category, chains, TVL, age). Never invents or names a non-existent token.
+ * Derive 7 concrete, differentiated farm steps for a pre-token protocol solely from its
+ * snapshot fields (category, 7-day growth band, chain count, TVL band, age). Never invents
+ * or names a non-existent token. Step 7 summarizes total working capital, gas, and time.
  */
 export function buildFarmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = primaryChain(p);
   const altChain = secondaryChain(p);
+  const chainCount = p.chains.length;
   const gas = gasProfile(chain);
   const capital = capitalBandUsd(p.tvl_usd);
   const hold = holdingDays(age);
   const strat = categoryStrategy(p, capital, chain, altChain, gas, hold);
-  const multiChainNote = altChain !== null ? ` (also active on ${altChain})` : '';
+  const chg = typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : null;
+  const growthBand: 'surging' | 'falling' | 'flat' = chg !== null && chg >= 20 ? 'surging' : chg !== null && chg <= -20 ? 'falling' : 'flat';
+
+  // Step 1: wallet setup scaled to chain footprint and capital band.
+  const walletChainNote =
+    chainCount >= 3 && altChain !== null
+      ? ` plus a gas reserve on ${altChain} (spans ${chainCount} chains)`
+      : altChain !== null
+        ? ` (also active on ${altChain})`
+        : ' (single-chain focus)';
+
+  // Step 2: core deployment varied by TVL band (>= $1B split vs < $50M shallow-liquidity warning).
+  let coreAction = strat.coreAction;
+  if (p.tvl_usd >= 1_000_000_000) {
+    const half = Math.round(capital / 2);
+    coreAction = `${strat.coreAction} Because TVL exceeds $1B, split the $${capital} evenly ($${half} each) across two distinct pools or vaults to limit single-pool concentration.`;
+  } else if (p.tvl_usd < 50_000_000) {
+    coreAction = `${strat.coreAction} Keep the position in one flagship pool and verify depth first — below $50M TVL, cap single deposits to avoid shallow-liquidity slippage above 0.5%.`;
+  } else {
+    coreAction = `${strat.coreAction} Focus on the deepest flagship pool on ${chain} for clean exit liquidity.`;
+  }
+
+  // Step 3: weekly cadence varied by 7-day TVL growth band (surging >= +20%, falling <= -20%, flat).
+  let weeklyAction = strat.weeklyAction;
+  let weeklyCost = `${gas.weekly} plus routine protocol fees`;
+  if (growthBand === 'surging' && chg !== null) {
+    weeklyAction = `${strat.weeklyAction} With 7d TVL surging (+${chg.toFixed(1)}%), lean into momentum by adding $20-$40 on strength while checking that inflows stay broad rather than single-whale.`;
+    weeklyCost = `$20-$40 optional momentum add plus ${gas.weekly}`;
+  } else if (growthBand === 'falling' && chg !== null) {
+    weeklyAction = `With 7d TVL falling (${chg.toFixed(1)}%), scale weekly ${p.name} interactions on ${chain} down to a $5-$10 test size and monitor net outflows before committing fresh capital.`;
+    weeklyCost = `$5-$10 test add plus ${gas.weekly}`;
+  }
+
+  // Step 4: risk/tenure varied by age band plus tightened exit trigger when 7d TVL is falling.
+  const riskAction =
+    growthBand === 'falling' && chg !== null
+      ? `${strat.riskAction} Tightened outflow trigger (7d TVL ${chg.toFixed(1)}%): unwind within 24 hours if pool TVL falls another 15% or exit liquidity thins.`
+      : strat.riskAction;
+
+  // Step 5: chain-footprint step (>= 3 chains multi-chain slice vs 2 chains vs focused single-chain).
+  let chainStep: FarmStep;
+  if (chainCount >= 3 && altChain !== null) {
+    const slice = Math.max(15, Math.round(capital * 0.25));
+    const altGas = gasProfile(altChain);
+    chainStep = {
+      action: `Verify multi-chain eligibility across ${possessive(p.name)} ${chainCount} active networks by deploying a $${slice} (25%) slice on ${altChain} alongside your main ${chain} position and confirming both addresses log cleanly.`,
+      cost: `$${slice} slice (within your $${capital} budget) plus ${altGas.setup}`,
+      time: '15 minutes multi-chain setup',
+    };
+  } else if (chainCount === 2 && altChain !== null) {
+    const altGas = gasProfile(altChain);
+    chainStep = {
+      action: `Keep your primary $${capital} ${p.name} position on ${chain}, and run one small $15-$20 check on ${altChain} only if fee tiers or pool depth are meaningfully better there.`,
+      cost: `$0-$20 optional secondary check plus ${altGas.weekly}`,
+      time: '10 minutes',
+    };
+  } else {
+    chainStep = {
+      action: `Keep a focused single-chain footprint on ${chain} — ${p.name} operates on one chain, so concentrate all $${capital} in one clean wallet rather than fragmenting balances or paying bridge fees.`,
+      cost: '$0 (avoids bridge overhead)',
+      time: '5 minutes weekly check',
+    };
+  }
+
+  // Step 6: category watch signals + local farm log.
+  const monitorAndLogAction = `${strat.watchAction} Log your wallet, ${chain} deposit date, $${capital} ${strat.positionType}, tx hashes, and cumulative gas locally.`;
+
+  // Step 7: per-plan total summary (parsed by dashboard as Action + Cost + Time, styled as .step-total).
+  const setupMins = chainCount >= 3 ? 55 : chainCount === 2 ? 50 : 45;
+  const weeklyRange = growthBand === 'falling' ? '10-15 minutes' : '10-15 minutes';
+  const totalStep: FarmStep = {
+    action: `Plan total: $${capital} working capital + ~${gas.totalGas} gas across 7 steps; setup ~${setupMins} minutes, then ${weeklyRange} weekly for at least ${hold.days} days.`,
+    cost: `$${capital} working capital + ~${gas.totalGas} gas`,
+    time: `~${setupMins} minutes setup + ${weeklyRange} weekly`,
+  };
 
   return [
     {
-      action: `Create a dedicated farming wallet isolated from your main holdings, store its recovery phrase offline, and fund it with $${capital} plus gas on ${chain}${multiChainNote}; ${p.name} currently records no token.`,
+      action: `Create a dedicated farming wallet isolated from your main holdings, store its recovery phrase offline, and fund it with $${capital} plus gas on ${chain}${walletChainNote}; ${p.name} currently records no token.`,
       cost: `${gas.buffer} plus $${capital} in deployable capital`,
       time: '10 minutes',
     },
     {
-      action: strat.coreAction,
+      action: coreAction,
       cost: `$${capital} working capital plus ${gas.setup}`,
       time: strat.coreTime,
     },
     {
-      action: strat.weeklyAction,
-      cost: `${gas.weekly} plus routine protocol fees`,
+      action: weeklyAction,
+      cost: weeklyCost,
       time: strat.weeklyTime,
     },
     {
-      action: strat.riskAction,
+      action: riskAction,
       cost: strat.riskCost,
       time: strat.riskTime,
     },
+    chainStep,
     {
-      action: strat.watchAction,
+      action: monitorAndLogAction,
       cost: strat.watchCost,
       time: strat.watchTime,
     },
-    {
-      action: `Log your wallet address, ${chain} deployment date, $${capital} ${strat.positionType}, weekly transaction hashes, and cumulative gas spent in a local farm log so you can audit costs and unwind cleanly.`,
-      cost: '$0 (local spreadsheet or plain-text log)',
-      time: '5 minutes per session',
-    },
+    totalStep,
   ];
 }
 
@@ -933,6 +1177,7 @@ export function buildBoard(snapshot: Snapshot, model?: ModelConfig): { board: Bo
     is_watchlist: watchlistSet.has(protocol.slug),
     age_days: valuation.age_days,
     implied_value_usd: valuation.implied_value_usd,
+    derivation: formatDerivation(protocol.tvl_usd, valuation),
     model: {
       base_multiple: valuation.base_multiple,
       multiple_source: valuation.multiple_source,
@@ -988,6 +1233,7 @@ export function toRadarRow(row: BoardRow): RadarRow {
     is_watchlist: row.is_watchlist,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    derivation: row.derivation,
     base_multiple: row.model.base_multiple,
     multiple_source: row.model.multiple_source,
     multiple_group: row.model.multiple_group,
@@ -998,9 +1244,15 @@ export function toRadarRow(row: BoardRow): RadarRow {
   };
 }
 
-/** Build the board rows, calibration metadata, and dashboard payload from a parsed snapshot. */
-export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; calibration: Calibration; radar: RadarData } {
+/** Build the board rows, calibration metadata, 5-fold backtest, and dashboard payload from a parsed snapshot. */
+export function buildRadar(snapshot: Snapshot): {
+  board: BoardRow[];
+  calibration: Calibration;
+  backtest: BacktestSummary;
+  radar: RadarData;
+} {
   const { board, calibration, model } = buildBoard(snapshot);
+  const backtest = backtestCalibration(snapshot);
   const live = liveRows(snapshot);
   const earlyCount = board.filter((r) => !r.is_watchlist).length;
 
@@ -1010,6 +1262,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; calibration
     floor_usd: snapshot.floor_usd,
     model,
     calibration,
+    backtest,
     model_version: MODEL_VERSION,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
@@ -1019,7 +1272,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; calibration
     live,
   };
 
-  return { board, calibration, radar };
+  return { board, calibration, backtest, radar };
 }
 
 /** Parse and validate snapshot.json text into a typed Snapshot object. */

@@ -63,7 +63,8 @@ button { cursor: pointer; }
 .kpi-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
 .kpi-value { font-size: 19px; line-height: 1.18; font-weight: 700; color: var(--ink); letter-spacing: -0.02em; }
 .kpi-accent .kpi-value { color: var(--accent-bright); }
-.kpi-sub { font-size: 11px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpi-sub, .proto-sub, .cal-name span:first-child, .top10-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kpi-sub { font-size: 11px; color: var(--ink-2); }
 
 /* Toolbar */
 .toolbar { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; padding: 8px 11px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md); }
@@ -122,7 +123,7 @@ button { cursor: pointer; }
 .proto-cell { display: grid; gap: 1px; min-width: 175px; }
 .proto-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .proto-name { font-weight: 600; color: var(--ink); font-size: 13px; }
-.proto-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 245px; }
+.proto-sub { font-size: 11px; color: var(--muted); max-width: 245px; }
 
 .badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 4px; font-size: 9.5px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; white-space: nowrap; }
 .badge-wl { background: var(--accent-soft); color: var(--accent-bright); border: 1px solid var(--accent-border); }
@@ -133,6 +134,7 @@ button { cursor: pointer; }
 .mult-cell { display: inline-flex; align-items: center; justify-content: flex-end; gap: 5px; }
 .mult-src { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.04em; padding: 1px 4px; border-radius: 3px; border: 1px solid var(--border); color: var(--muted); }
 .mult-src.is-cat { color: var(--accent-bright); border-color: var(--accent-border); background: var(--accent-soft); }
+.mult-src.is-sib { color: var(--ink-2); border-color: var(--border-strong); background: var(--surface-2); }
 
 .implied-cell { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
 .implied-val { font-weight: 700; color: var(--ink); font-size: 13px; }
@@ -162,14 +164,27 @@ button { cursor: pointer; }
 .global-cal-sub { font-size: 10.5px; font-weight: 400; color: var(--ink-2); }
 .global-cal-val { font-size: 17px; font-weight: 700; color: var(--accent-bright); }
 
+.ev-box { background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-sm); padding: 7px 9px; display: grid; gap: 5px; }
+.ev-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
+.ev-stat { background: var(--surface); border: 1px solid var(--border); border-radius: 4px; padding: 3px 5px; display: grid; }
+.ev-stat span { font-size: 9.5px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+.ev-stat strong { font-size: 11.5px; color: var(--ink); }
+.ev-note { font-size: 10.5px; line-height: 1.35; color: var(--ink-2); }
+
+.top10-list { display: grid; gap: 2px; }
+.top10-row { width: 100%; display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; align-items: center; gap: 5px; padding: 2px 6px; border: 1px solid transparent; border-radius: 4px; background: transparent; text-align: left; font-size: 11.5px; color: var(--ink-2); }
+.top10-row:hover { background: var(--surface-2); border-color: var(--border); color: var(--ink); }
+.top10-rank { font-size: 10.5px; font-weight: 700; color: var(--accent-bright); }
+.top10-name { color: var(--ink); }
+.top10-val { font-size: 11px; font-weight: 600; color: var(--ink-2); }
+
 .cal-section { display: grid; gap: 4px; }
 .cal-title { display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.045em; color: var(--muted); }
 .cal-list { display: grid; gap: 2px; }
-.cal-row { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 52px 48px; align-items: center; gap: 6px; padding: 3px 6px; border: 1px solid transparent; border-radius: 5px; background: transparent; text-align: left; font-size: 11.5px; color: var(--ink-2); }
+.cal-row { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr) 52px 48px; align-items: center; gap: 6px; padding: 2px 6px; border: 1px solid transparent; border-radius: 5px; background: transparent; text-align: left; font-size: 11.5px; color: var(--ink-2); }
 .cal-row:hover { background: var(--surface-2); border-color: var(--border); color: var(--ink); }
 .cal-row.is-active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-bright); }
 .cal-name { display: flex; align-items: baseline; justify-content: space-between; gap: 4px; min-width: 0; }
-.cal-name span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cal-n { font-size: 10px; color: var(--muted); flex: none; }
 .cal-track { height: 5px; border-radius: 999px; background: var(--bg); overflow: hidden; }
 .cal-track i { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
@@ -221,6 +236,9 @@ button { cursor: pointer; }
 .farm-section { display: grid; gap: 5px; }
 .step-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
 .step-card { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 8px; padding: 6px 9px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--r-sm); }
+.step-card.step-total { background: var(--accent-soft); border-color: var(--accent-border); }
+.step-card.step-total .step-num { background: var(--accent); color: #09111d; }
+.step-card.step-total .step-action { font-weight: 600; color: var(--accent-bright); }
 .step-num { width: 20px; height: 20px; border-radius: 50%; background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent-bright); display: grid; place-items: center; font-size: 10.5px; font-weight: 700; margin-top: 1px; }
 .step-body { display: grid; gap: 4px; }
 .step-action { font-size: 11.6px; line-height: 1.34; color: var(--ink); }

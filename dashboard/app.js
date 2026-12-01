@@ -1,7 +1,5 @@
-// Token Radar static dashboard.
-// Renders entirely from window.RADAR (data.js beside dashboard/), with zero network calls.
-// Recomputes each protocol's calibrated implied value directly from snapshot inputs so the
-// rendered board and valuation model agree verbatim.
+// Token Radar static dashboard (calibrated-4, zero network calls).
+// Renders from window.RADAR (../data.js) and independently verifies each row's valuation.
 (() => {
   'use strict';
 
@@ -9,7 +7,7 @@
   if (!DATA || !Array.isArray(DATA.rows)) return;
 
   const MODEL = DATA.model || {};
-  const CAL = DATA.calibration || {
+  const CAL = Object.assign({
     global_multiple: MODEL.base_multiple || 0.246,
     global_count: MODEL.live_comparable_count || 0,
     min_category_comparables: MODEL.min_category_comparables || 5,
@@ -18,7 +16,7 @@
     sibling_multiples: MODEL.sibling_multiples || {},
     sibling_counts: MODEL.sibling_counts || {},
     category_to_sibling: MODEL.category_to_sibling || {},
-  };
+  }, DATA.calibration || {});
 
   const state = {
     view: 'pre-token',
@@ -35,40 +33,26 @@
 
   const $ = (id) => document.getElementById(id);
   const dom = {
-    metaVersion: $('meta-version'),
-    metaAsof: $('meta-asof'),
-    metaFloor: $('meta-floor'),
-    kpiStrip: $('kpi-strip'),
-    btnPre: $('btn-view-pre'),
-    btnLive: $('btn-view-live'),
-    countPre: $('count-pre'),
-    countLive: $('count-live'),
-    countWatchlist: $('count-watchlist'),
-    search: $('filter-search'),
-    category: $('filter-category'),
-    chain: $('filter-chain'),
-    watchlistBtn: $('filter-watchlist'),
-    resetBtn: $('filter-reset'),
-    resultStatus: $('result-status'),
-    liveBanner: $('live-banner'),
-    activeFilterBar: $('active-filter-bar'),
-    tableHead: $('table-head'),
-    tableBody: $('table-body'),
-    emptyState: $('empty-state'),
-    emptyReset: $('empty-reset'),
-    modelPanel: $('model-panel'),
-    footSource: $('foot-source'),
-    drawerBackdrop: $('drawer-backdrop'),
-    drawer: $('detail-drawer'),
-    drawerContent: $('drawer-content'),
+    metaVersion: $('meta-version'), metaAsof: $('meta-asof'), metaFloor: $('meta-floor'),
+    kpiStrip: $('kpi-strip'), btnPre: $('btn-view-pre'), btnLive: $('btn-view-live'),
+    countPre: $('count-pre'), countLive: $('count-live'), countWatchlist: $('count-watchlist'),
+    search: $('filter-search'), category: $('filter-category'), chain: $('filter-chain'),
+    watchlistBtn: $('filter-watchlist'), resetBtn: $('filter-reset'), resultStatus: $('result-status'),
+    liveBanner: $('live-banner'), activeFilterBar: $('active-filter-bar'),
+    tableHead: $('table-head'), tableBody: $('table-body'),
+    emptyState: $('empty-state'), emptyReset: $('empty-reset'),
+    modelPanel: $('model-panel'), footSource: $('foot-source'),
+    drawerBackdrop: $('drawer-backdrop'), drawer: $('detail-drawer'), drawerContent: $('drawer-content'),
   };
 
   // --- Formatting & DOM helpers ---
 
+  const hasOwn = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+  const isNum = (n) => typeof n === 'number' && Number.isFinite(n);
   const usdWhole = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 
   function formatUsd(n) {
-    if (n === null || n === undefined || !Number.isFinite(n)) return 'n/a';
+    if (!isNum(n)) return 'n/a';
     const a = Math.abs(n);
     if (a >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
     if (a >= 1e6) return `$${(n / 1e6).toFixed(1)}M`;
@@ -76,22 +60,15 @@
     return usdWhole.format(n);
   }
 
-  function formatPct(n) {
-    if (n === null || n === undefined || !Number.isFinite(n)) return 'n/a';
-    return `${n > 0 ? '+' : ''}${n.toFixed(2)}%`;
-  }
-
-  function formatMult(n, digits = 4) {
-    return n === null || n === undefined || !Number.isFinite(n) ? 'n/a' : `${n.toFixed(digits)}x`;
-  }
+  const formatPct = (n) => (isNum(n) ? `${n > 0 ? '+' : ''}${n.toFixed(2)}%` : 'n/a');
+  const formatMult = (n, d = 4) => (isNum(n) ? `${n.toFixed(d)}x` : 'n/a');
+  const deltaClass = (n) => (!isNum(n) || n === 0 ? 'flat' : n > 0 ? 'pos' : 'neg');
 
   function formatAge(days, compact = false) {
-    if (days === null || days === undefined || !Number.isFinite(days)) return compact ? 'n/a' : 'Unreported';
+    if (!isNum(days)) return compact ? 'n/a' : 'Unreported';
     if (days >= 365) return compact ? `${(days / 365).toFixed(1)}y` : `${(days / 365).toFixed(1)}y (${Math.round(days)}d)`;
     return `${Math.round(days)}d`;
   }
-
-  const deltaClass = (n) => (n === null || n === undefined || !Number.isFinite(n) || n === 0 ? 'flat' : n > 0 ? 'pos' : 'neg');
 
   function el(tag, attrs, ...children) {
     const node = document.createElement(tag);
@@ -114,18 +91,14 @@
   // --- Calibrated valuation arithmetic (mirrors lib/model.ts) ---
 
   function resolveBaseMultiple(category) {
-    const mults = CAL.category_multiples || {};
-    const counts = CAL.category_counts || {};
-    if (category && Object.prototype.hasOwnProperty.call(mults, category)) {
-      return { multiple: mults[category], source: 'category', group: category, count: counts[category] || CAL.min_category_comparables || 5 };
+    const minC = CAL.min_category_comparables || 5;
+    if (category && hasOwn(CAL.category_multiples, category)) {
+      return { multiple: CAL.category_multiples[category], source: 'category', group: category, count: CAL.category_counts[category] || minC };
     }
-    const sibMap = CAL.category_to_sibling || {};
-    const sibMults = CAL.sibling_multiples || {};
-    const sibCounts = CAL.sibling_counts || {};
-    if (category && Object.prototype.hasOwnProperty.call(sibMap, category)) {
-      const fam = sibMap[category];
-      if (Object.prototype.hasOwnProperty.call(sibMults, fam)) {
-        return { multiple: sibMults[fam], source: 'sibling', group: fam, count: sibCounts[fam] || CAL.min_category_comparables || 5 };
+    if (category && hasOwn(CAL.category_to_sibling, category)) {
+      const fam = CAL.category_to_sibling[category];
+      if (hasOwn(CAL.sibling_multiples, fam)) {
+        return { multiple: CAL.sibling_multiples[fam], source: 'sibling', group: fam, count: CAL.sibling_counts[fam] || minC };
       }
     }
     return { multiple: CAL.global_multiple, source: 'global', group: null, count: CAL.global_count || 0 };
@@ -133,14 +106,14 @@
 
   function recomputeImpliedValue(row) {
     const base = resolveBaseMultiple(row.category);
-    const rawChg = typeof row.change_7d === 'number' && Number.isFinite(row.change_7d) ? row.change_7d : 0;
-    const clampedGrowth = Math.min(MODEL.growth_cap ?? 120, Math.max(MODEL.growth_floor ?? -60, rawChg));
-    const growthMult = 1 + (clampedGrowth / 100) * (MODEL.growth_weight ?? 0.5);
-    const effAge = row.age_days ?? MODEL.unknown_age_days ?? 365;
+    const chg = isNum(row.change_7d) ? row.change_7d : 0;
+    const growthPct = Math.min(MODEL.growth_cap ?? 120, Math.max(MODEL.growth_floor ?? -60, chg));
+    const growthMult = 1 + (growthPct / 100) * (MODEL.growth_weight ?? 0.5);
+    const effectiveAge = row.age_days ?? MODEL.unknown_age_days ?? 365;
     const matDays = MODEL.maturity_days ?? 1095;
-    const maturityMult = (MODEL.maturity_floor ?? 0.6) + (Math.min(Math.max(effAge, 0), matDays) / matDays) * (MODEL.maturity_range ?? 0.4);
+    const maturityMult = (MODEL.maturity_floor ?? 0.6) + (Math.min(Math.max(effectiveAge, 0), matDays) / matDays) * (MODEL.maturity_range ?? 0.4);
     const implied = Math.max(1, Math.round(row.tvl_usd * base.multiple * growthMult * maturityMult));
-    return { implied, base, growthMult, maturityMult, effectiveAge: effAge, matchesBoard: implied === row.implied_value_usd };
+    return { implied, base, growthMult, maturityMult, effectiveAge, matchesBoard: implied === row.implied_value_usd };
   }
 
   function parseFarmStep(stepStr) {
@@ -170,7 +143,7 @@
       for (const ch of r.chains || []) chainCounts[ch] = (chainCounts[ch] || 0) + 1;
     }
 
-    const byFreq = (map) => Object.keys(map).sort((a, b) => map[b] - map[a] || (a < b ? -1 : a > b ? 1 : 0));
+    const byFreq = (m) => Object.keys(m).sort((a, b) => m[b] - m[a] || (a < b ? -1 : a > b ? 1 : 0));
     const cats = byFreq(catCounts);
     const chains = byFreq(chainCounts);
     if (state.category !== 'all' && !catCounts[state.category]) state.category = 'all';
@@ -196,8 +169,7 @@
       if (state.category !== 'all' && (r.category || 'Uncategorized') !== state.category) return false;
       if (state.chain !== 'all' && (!r.chains || !r.chains.includes(state.chain))) return false;
       if (!q) return true;
-      const hay = `${r.name} ${r.slug} ${r.category || ''} ${r.symbol || ''} ${(r.chains || []).join(' ')}`.toLowerCase();
-      return hay.includes(q);
+      return `${r.name} ${r.slug} ${r.category || ''} ${r.symbol || ''} ${(r.chains || []).join(' ')}`.toLowerCase().includes(q);
     });
   }
 
@@ -206,11 +178,10 @@
     const dir = state.view === 'live' ? state.liveSortDir : state.sortDir;
     return rows.slice().sort((a, b) => {
       const av = a[key], bv = b[key];
-      const aNull = av === null || av === undefined || !Number.isFinite(av);
-      const bNull = bv === null || bv === undefined || !Number.isFinite(bv);
-      if (aNull && bNull) return a.slug < b.slug ? -1 : 1;
-      if (aNull) return 1;
-      if (bNull) return -1;
+      const aN = !isNum(av), bN = !isNum(bv);
+      if (aN && bN) return a.slug < b.slug ? -1 : 1;
+      if (aN) return 1;
+      if (bN) return -1;
       if (av !== bv) return (av - bv) * dir;
       if (a.rank !== undefined && b.rank !== undefined && a.rank !== b.rank) return a.rank - b.rank;
       return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
@@ -223,17 +194,16 @@
   // --- Board rendering ---
 
   function renderKpis(filtered) {
+    const isLive = state.view === 'live';
     const totalImplied = DATA.rows.reduce((s, r) => s + r.implied_value_usd, 0);
     const totalTvl = DATA.rows.reduce((s, r) => s + r.tvl_usd, 0);
     const shownTvl = filtered.reduce((s, r) => s + (r.tvl_usd || 0), 0);
-    const shownVal = filtered.reduce((s, r) => s + (state.view === 'live' ? r.mcap_usd || 0 : r.implied_value_usd || 0), 0);
-    const catCount = Object.keys(CAL.category_multiples || {}).length;
-    const sibCount = Object.keys(CAL.sibling_multiples || {}).length;
+    const shownVal = filtered.reduce((s, r) => s + (isLive ? r.mcap_usd || 0 : r.implied_value_usd || 0), 0);
+    const catCount = Object.keys(CAL.category_multiples).length;
+    const sibCount = Object.keys(CAL.sibling_multiples).length;
     const filteredOn = hasActiveFilters();
-    const topPre = filteredOn
-      ? filtered.reduce((best, r) => (!best || r.rank < best.rank ? r : best), null)
-      : DATA.rows[0];
-    const topLive = filtered.reduce((best, r) => (!best || (r.mcap_usd || 0) > (best.mcap_usd || 0) ? r : best), null);
+    const topPre = filteredOn ? filtered.reduce((b, r) => (!b || r.rank < b.rank ? r : b), null) : DATA.rows[0];
+    const topLive = filtered.reduce((b, r) => (!b || (r.mcap_usd || 0) > (b.mcap_usd || 0) ? r : b), null);
 
     const kpiCard = (label, value, sub, accent = false, mono = true) =>
       el('div', { class: `kpi-card${accent ? ' kpi-accent' : ''}` },
@@ -244,27 +214,13 @@
 
     dom.kpiStrip.replaceChildren(
       kpiCard('Pre-Token Radar Coverage', `${DATA.board_size} protocols`, `${DATA.watchlist_size}/${DATA.watchlist_size} watchlist + ${DATA.early_size} early pre-token`),
-      state.view === 'live'
-        ? kpiCard(filteredOn ? 'Filtered Live Market Cap' : 'Live Reference Market Cap', formatUsd(shownVal), `${filtered.length} traded protocols · TVL ${formatUsd(shownTvl)}`, true)
-        : kpiCard(filteredOn ? 'Filtered Implied Value' : 'Board Implied Value', formatUsd(filteredOn ? shownVal : totalImplied), filteredOn ? `${filtered.length} matching · TVL ${formatUsd(shownTvl)}` : `Across ${formatUsd(totalTvl)} total pre-token TVL`, true),
-      kpiCard('Global Calibrated Multiple', formatMult(CAL.global_multiple, 4), `Median mcap/TVL · ${CAL.global_count} comps · ${catCount} cat + ${sibCount} sibling`),
-      state.view === 'live'
-        ? kpiCard(
-            filteredOn ? 'Top Live (Filtered)' : 'Top Live Comparable',
-            topLive ? topLive.name : '--',
-            topLive ? `${formatUsd(topLive.mcap_usd)} mcap · ${formatUsd(topLive.tvl_usd)} TVL` : 'No matching protocols',
-            false,
-            false,
-          )
-        : kpiCard(
-            filteredOn ? 'Rank #1 (Filtered)' : 'Rank #1 Pre-Token',
-            topPre ? topPre.name : '--',
-            topPre
-              ? (filteredOn ? `#${topPre.rank} board · ${formatUsd(topPre.implied_value_usd)} implied · ${formatUsd(topPre.tvl_usd)} TVL` : `${formatUsd(topPre.implied_value_usd)} implied · ${formatUsd(topPre.tvl_usd)} TVL`)
-              : 'No matching protocols',
-            false,
-            false,
-          ),
+      isLive
+        ? kpiCard(filteredOn ? 'Filtered Live Market Cap' : 'Live Reference Market Cap', formatUsd(shownVal), `${filtered.length} traded · TVL ${formatUsd(shownTvl)}`, true)
+        : kpiCard(filteredOn ? 'Filtered Implied Value' : 'Board Implied Value', formatUsd(filteredOn ? shownVal : totalImplied), filteredOn ? `${filtered.length} matching · TVL ${formatUsd(shownTvl)}` : `Across ${formatUsd(totalTvl)} pre-token TVL`, true),
+      kpiCard('Global Calibrated Multiple', formatMult(CAL.global_multiple, 4), `Median mcap/TVL · ${CAL.global_count} comps · ${catCount} cat + ${sibCount} sib`),
+      isLive
+        ? kpiCard(filteredOn ? 'Top Live (Filtered)' : 'Top Live Comparable', topLive ? topLive.name : '--', topLive ? `${formatUsd(topLive.mcap_usd)} mcap · ${formatUsd(topLive.tvl_usd)} TVL` : 'No matches', false, false)
+        : kpiCard(filteredOn ? 'Rank #1 (Filtered)' : 'Rank #1 Pre-Token', topPre ? topPre.name : '--', topPre ? `${filteredOn ? `#${topPre.rank} · ` : ''}${formatUsd(topPre.implied_value_usd)} implied · ${formatUsd(topPre.tvl_usd)} TVL` : 'No matches', false, false),
     );
   }
 
@@ -280,15 +236,10 @@
 
     dom.activeFilterBar.replaceChildren(
       el('span', { class: 'meta-label', text: 'Active filters:' }),
-      ...pills.map((pill) =>
+      ...pills.map((p) =>
         el('span', { class: 'filter-pill' },
-          pill.label,
-          el('button', {
-            type: 'button',
-            'aria-label': `Remove ${pill.label}`,
-            text: '×',
-            onclick: () => { pill.clear(); syncControls(); render(); },
-          }),
+          p.label,
+          el('button', { type: 'button', 'aria-label': `Remove ${p.label}`, text: '×', onclick: () => { p.clear(); syncControls(); render(); } }),
         ),
       ),
     );
@@ -317,24 +268,18 @@
     );
   }
 
-  const chainSummary = (chains) =>
-    chains && chains.length > 0 ? `${chains.slice(0, 3).join(', ')}${chains.length > 3 ? ` +${chains.length - 3}` : ''}` : 'Multi-chain';
+  const chainSummary = (c) => (c && c.length > 0 ? `${c.slice(0, 3).join(', ')}${c.length > 3 ? ` +${c.length - 3}` : ''}` : 'Multi-chain');
 
-  function rowEvents(slug) {
-    return {
-      tabindex: '0',
-      'data-slug': slug,
-      'data-selected': state.selectedSlug === slug ? 'true' : 'false',
-      onclick: () => openProtocolDetail(slug),
-      onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openProtocolDetail(slug); } },
-    };
-  }
+  const rowEvents = (slug) => ({
+    tabindex: '0',
+    'data-slug': slug,
+    'data-selected': state.selectedSlug === slug ? 'true' : 'false',
+    onclick: () => openProtocolDetail(slug),
+    onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openProtocolDetail(slug); } },
+  });
 
   function renderTable(rows) {
-    if (state.view === 'live') {
-      renderLiveTable(rows);
-      return;
-    }
+    if (state.view === 'live') { renderLiveTable(rows); return; }
 
     dom.tableHead.replaceChildren(el('tr', null,
       makeSortHeader('Rank', 'rank', false),
@@ -380,12 +325,7 @@
         el('td', { class: 'col-num num', text: formatAge(r.age_days, true) }),
         el('td', { class: 'col-num num' }, el('span', { class: 'mult-cell' },
           el('span', { text: formatMult(r.base_multiple, 2) }),
-          el('span', {
-            class: `mult-src${isCat ? ' is-cat' : ''}`,
-            style: isSib ? 'color:var(--ink-2);border-color:var(--border-strong);background:var(--surface-2)' : null,
-            title: srcTitle,
-            text: srcCode,
-          }),
+          el('span', { class: `mult-src${isCat ? ' is-cat' : isSib ? ' is-sib' : ''}`, title: srcTitle, text: srcCode }),
         )),
         el('td', { class: 'col-num' }, el('div', { class: 'implied-cell' },
           el('span', { class: 'implied-val num', text: formatUsd(r.implied_value_usd) }),
@@ -435,28 +375,38 @@
   }
 
   function renderModelPanel() {
-    const minComps = CAL.min_category_comparables || 5;
-    const entries = Object.entries(CAL.category_multiples || {})
-      .map(([name, mult]) => ({ name, mult, count: (CAL.category_counts || {})[name] || 0 }))
-      .sort((a, b) => b.mult - a.mult);
-    const sibEntries = Object.entries(CAL.sibling_multiples || {})
-      .map(([name, mult]) => ({ name, mult, count: (CAL.sibling_counts || {})[name] || 0 }))
-      .sort((a, b) => b.mult - a.mult);
+    const minC = CAL.min_category_comparables || 5;
+    const bt = DATA.backtest;
+    const toList = (mults, counts) => Object.entries(mults).map(([name, mult]) => ({ name, mult, count: counts[name] || 0 })).sort((a, b) => b.mult - a.mult);
+    const entries = toList(CAL.category_multiples, CAL.category_counts);
+    const sibEntries = toList(CAL.sibling_multiples, CAL.sibling_counts);
     const sibMembers = Object.create(null);
-    for (const [cat, fam] of Object.entries(CAL.category_to_sibling || {})) {
-      (sibMembers[fam] ||= []).push(cat);
-    }
+    for (const [cat, fam] of Object.entries(CAL.category_to_sibling)) (sibMembers[fam] ||= []).push(cat);
     const maxMult = Math.max(CAL.global_multiple || 0.25, ...entries.map((e) => e.mult), ...sibEntries.map((e) => e.mult));
+
+    const evStat = (label, val) => el('div', { class: 'ev-stat' }, el('span', { text: label }), el('strong', { class: 'num', text: val }));
+    const barRow = (item, clickable) => {
+      const w = Math.max(5, Math.round((item.mult / maxMult) * 100));
+      const mapped = (sibMembers[item.name] || []).join(', ');
+      const attrs = clickable
+        ? { type: 'button', class: `cal-row${state.category === item.name ? ' is-active' : ''}`, title: `Filter board to ${item.name}`, onclick: () => { state.category = state.category === item.name ? 'all' : item.name; syncControls(); render(); } }
+        : { class: 'cal-row', style: 'cursor:default', title: mapped ? `Sibling fallback for: ${mapped}` : `Sibling median (${item.count} live comps)` };
+      return el(clickable ? 'button' : 'div', attrs,
+        el('span', { class: 'cal-name' }, el('span', { text: item.name }), el('span', { class: 'cal-n num', text: `n=${item.count}` })),
+        el('span', { class: 'cal-track', 'aria-hidden': 'true' }, el('i', { style: `width:${w}%${clickable ? '' : ';opacity:0.72'}` })),
+        el('span', { class: 'cal-mult num', text: formatMult(item.mult, 4) }),
+      );
+    };
 
     dom.modelPanel.replaceChildren(
       el('div', { class: 'model-head' },
         el('h2', { text: 'Implied Value Model' }),
-        el('span', { class: 'model-tag num', text: DATA.model_version || 'calibrated-3' }),
+        el('span', { class: 'model-tag num', text: DATA.model_version || 'calibrated-4' }),
       ),
       el('div', { class: 'formula-box' },
         el('div', { class: 'formula-eq', text: 'Implied = TVL × Base × Growth × Maturity' }),
         el('div', { class: 'formula-terms' },
-          el('span', null, el('code', { text: 'Base' }), ` = cat median (n≥${minComps}), sibling (n≥${minComps}), else global`),
+          el('span', null, el('code', { text: 'Base' }), ` = cat median (n≥${minC}), sibling (n≥${minC}), else global`),
           el('span', null, el('code', { text: 'Growth' }), ' = 1 + clamp(7d%, -60, +120)×0.5 [0.70–1.60x]'),
           el('span', null, el('code', { text: 'Maturity' }), ' = 0.6 + min(age, 1095d)/1095×0.4 [0.60–1.00x]'),
         ),
@@ -468,48 +418,48 @@
         ),
         el('strong', { class: 'global-cal-val num', text: formatMult(CAL.global_multiple, 4) }),
       ),
+      bt ? el('div', { class: 'ev-box' },
+        el('div', { class: 'cal-title' },
+          el('span', { text: 'Calibration Evidence' }),
+          el('span', { class: 'num', text: `${bt.folds}-fold CV · n=${bt.n}` }),
+        ),
+        el('div', { class: 'ev-grid' },
+          evStat('MdAPE', `${bt.mdape_pct.toFixed(1)}%`),
+          evStat('Med Bias', `${bt.median_bias_pct >= 0 ? '+' : ''}${bt.median_bias_pct.toFixed(1)}%`),
+          evStat('Spearman rho', bt.spearman.toFixed(3)),
+          evStat('Within ±25%', `${bt.within_25_pct.toFixed(1)}%`),
+          evStat('Within ±50%', `${bt.within_50_pct.toFixed(1)}%`),
+          evStat('Estimator', bt.estimator),
+        ),
+        el('p', {
+          class: 'ev-note',
+          text: 'Median beats trimmed-mean alternatives on bias and hit rate; point estimates are noisy, ranking is the claim.',
+        }),
+      ) : null,
       el('div', { class: 'cal-section' },
         el('div', { class: 'cal-title' },
-          el('span', { text: 'Category Medians (Click to Filter)' }),
-          el('span', { class: 'num', text: `${entries.length} groups` }),
+          el('span', { text: 'Top 10 by Implied Value' }),
+          el('span', { class: 'num', text: 'Click row' }),
         ),
-        el('div', { class: 'cal-list' }, ...entries.map((item) => {
-          const w = Math.max(5, Math.round((item.mult / maxMult) * 100));
-          return el('button', {
-            type: 'button',
-            class: `cal-row${state.category === item.name ? ' is-active' : ''}`,
-            style: 'padding:2px 6px',
-            title: `Filter board to ${item.name}`,
-            onclick: () => { state.category = state.category === item.name ? 'all' : item.name; syncControls(); render(); },
-          },
-            el('span', { class: 'cal-name' }, el('span', { text: item.name }), el('span', { class: 'cal-n num', text: `n=${item.count}` })),
-            el('span', { class: 'cal-track', 'aria-hidden': 'true' }, el('i', { style: `width:${w}%` })),
-            el('span', { class: 'cal-mult num', text: formatMult(item.mult, 4) }),
-          );
-        })),
+        el('div', { class: 'top10-list' }, ...DATA.rows.slice(0, 10).map((r) =>
+          el('button', { type: 'button', class: 'top10-row', title: `Open ${r.name}`, onclick: () => openProtocolDetail(r.slug) },
+            el('span', { class: 'top10-rank num', text: `#${r.rank}` }),
+            el('span', { class: 'top10-name', text: r.name }),
+            el('span', { class: 'top10-val num', text: formatUsd(r.implied_value_usd) }),
+          ),
+        )),
+      ),
+      el('div', { class: 'cal-section' },
+        el('div', { class: 'cal-title' }, el('span', { text: 'Category Medians (Click to Filter)' }), el('span', { class: 'num', text: `${entries.length} groups` })),
+        el('div', { class: 'cal-list' }, ...entries.map((item) => barRow(item, true))),
       ),
       sibEntries.length > 0 ? el('div', { class: 'cal-section' },
-        el('div', { class: 'cal-title' },
-          el('span', { text: 'Sibling-Group Fallbacks (SIB)' }),
-          el('span', { class: 'num', text: `${sibEntries.length} pools` }),
-        ),
-        el('div', { class: 'cal-list' }, ...sibEntries.map((item) => {
-          const w = Math.max(5, Math.round((item.mult / maxMult) * 100));
-          const mapped = (sibMembers[item.name] || []).join(', ');
-          return el('div', {
-            class: 'cal-row',
-            style: 'cursor:default;padding:2px 6px',
-            title: mapped ? `Pooled sibling fallback for: ${mapped}` : `Pooled sibling median (${item.count} live comps)`,
-          },
-            el('span', { class: 'cal-name' }, el('span', { text: item.name }), el('span', { class: 'cal-n num', text: `n=${item.count}` })),
-            el('span', { class: 'cal-track', 'aria-hidden': 'true' }, el('i', { style: `width:${w}%;opacity:0.72` })),
-            el('span', { class: 'cal-mult num', text: formatMult(item.mult, 4) }),
-          );
-        })),
+        el('div', { class: 'cal-title' }, el('span', { text: 'Sibling-Group Fallbacks (SIB)' }), el('span', { class: 'num', text: `${sibEntries.length} pools` })),
+        el('div', { class: 'cal-list' }, ...sibEntries.map((item) => barRow(item, false))),
       ) : null,
       el('div', { class: 'model-note' },
-        el('strong', { text: 'Records no token: ' }),
-        'Sparse categories (<5 live comps) inherit sibling medians by keyword stem before global fallback. Pre-token means no recorded mcap, ticker, or CoinGecko ID.',
+        el('strong', { text: 'Methodology: ' }),
+        `TVL × base multiple × growth × maturity. Sparse categories (<${minC} live comps) pool into sibling medians by keyword stem before global fallback; pre-token means no recorded mcap, ticker, or CoinGecko ID.`,
       ),
     );
   }
@@ -554,9 +504,9 @@
 
   function renderDetailDrawer(kind, row) {
     const chains = row.chains && row.chains.length > 0 ? row.chains : ['Primary chain'];
-    const chainStrip = el('div', { class: 'chain-strip', 'aria-label': 'Active chains' },
-      ...chains.map((c) => el('span', { class: 'chain-chip', text: c })),
-    );
+    const chainStrip = el('div', { class: 'chain-strip', 'aria-label': 'Active chains' }, ...chains.map((c) => el('span', { class: 'chain-chip', text: c })));
+    const dKpi = (label, val, cls = '', valCls = 'num') => el('div', { class: `d-kpi${cls}` }, el('span', { text: label }), el('strong', { class: valCls, text: val }));
+    const fBox = (label, val, sub, cls = '', subCls = '') => el('div', { class: `factor-box${cls}` }, el('span', { text: label }), el('strong', { class: 'num', text: val }), el('small', { class: subCls, text: sub }));
 
     if (kind === 'live') {
       const base = resolveBaseMultiple(row.category);
@@ -574,14 +524,14 @@
         ),
         chainStrip,
         el('div', { class: 'drawer-kpis' },
-          el('div', { class: 'd-kpi primary' }, el('span', { text: 'Recorded Market Cap' }), el('strong', { class: 'num', text: formatUsd(row.mcap_usd) })),
-          el('div', { class: 'd-kpi' }, el('span', { text: 'Protocol TVL' }), el('strong', { class: 'num', text: formatUsd(row.tvl_usd) })),
-          el('div', { class: 'd-kpi' }, el('span', { text: 'Actual Mcap / TVL' }), el('strong', { class: 'num', text: formatMult(row.mcap_tvl_ratio, 2) })),
-          el('div', { class: 'd-kpi' }, el('span', { text: '7d TVL Change' }), el('strong', { class: `num ${deltaClass(row.change_7d)}`, text: formatPct(row.change_7d) })),
+          dKpi('Recorded Market Cap', formatUsd(row.mcap_usd), ' primary'),
+          dKpi('Protocol TVL', formatUsd(row.tvl_usd)),
+          dKpi('Actual Mcap / TVL', formatMult(row.mcap_tvl_ratio, 2)),
+          dKpi('7d TVL Change', formatPct(row.change_7d), '', `num ${deltaClass(row.change_7d)}`),
         ),
         el('div', { class: 'model-note' },
           el('strong', { text: 'Calibration Context: ' }),
-          `${row.name} already trades (${row.symbol ? `$${row.symbol}` : 'live token'}) and is kept separate from the pre-token radar. Its benchmark multiple is ${formatMult(base.multiple, 4)} (${base.source === 'sibling' ? `${base.group} sibling` : base.source} median, n=${base.count}).`,
+          `${row.name} trades (${row.symbol ? `$${row.symbol}` : 'live token'}) and stays separate from the pre-token radar. Benchmark multiple: ${formatMult(base.multiple, 4)} (${base.source === 'sibling' ? `${base.group} sibling` : base.source} median, n=${base.count}).`,
         ),
       );
       return;
@@ -616,10 +566,10 @@
       ),
       chainStrip,
       el('div', { class: 'drawer-kpis' },
-        el('div', { class: 'd-kpi primary' }, el('span', { text: 'Implied Value' }), el('strong', { class: 'num', text: formatUsd(row.implied_value_usd) })),
-        el('div', { class: 'd-kpi' }, el('span', { text: 'Protocol TVL' }), el('strong', { class: 'num', text: formatUsd(row.tvl_usd) })),
-        el('div', { class: 'd-kpi' }, el('span', { text: '7d TVL Change' }), el('strong', { class: `num ${deltaClass(row.change_7d)}`, text: formatPct(row.change_7d) })),
-        el('div', { class: 'd-kpi' }, el('span', { text: 'Age (No Token)' }), el('strong', { class: 'num', text: formatAge(row.age_days) })),
+        dKpi('Implied Value', formatUsd(row.implied_value_usd), ' primary'),
+        dKpi('Protocol TVL', formatUsd(row.tvl_usd)),
+        dKpi('7d TVL Change', formatPct(row.change_7d), '', `num ${deltaClass(row.change_7d)}`),
+        dKpi('Age (No Token)', formatAge(row.age_days)),
       ),
       el('section', { class: 'breakdown-card', 'aria-label': 'Model valuation breakdown' },
         el('div', { class: 'section-bar' },
@@ -627,24 +577,25 @@
           el('span', { class: 'verify-pill num', text: calc.matchesBoard ? 'Formula verified' : 'Board value' }),
         ),
         el('div', { class: 'breakdown-grid' },
-          el('div', { class: 'factor-box' }, el('span', { text: 'Base Multiple' }), el('strong', { class: 'num', text: formatMult(row.base_multiple, 4) }), el('small', { text: srcLabel })),
-          el('div', { class: 'factor-box' }, el('span', { text: 'Growth Mult' }), el('strong', { class: 'num', text: formatMult(row.growth_multiplier, 4) }), el('small', { class: 'num', text: `7d: ${formatPct(row.change_7d)}` })),
-          el('div', { class: 'factor-box' }, el('span', { text: 'Maturity Mult' }), el('strong', { class: 'num', text: formatMult(row.maturity_multiplier, 4) }), el('small', { class: 'num', text: `eff. ${calc.effectiveAge}d / 1095d` })),
-          el('div', { class: 'factor-box result' }, el('span', { text: 'Implied Value' }), el('strong', { class: 'num', text: formatUsd(row.implied_value_usd) }), el('small', { text: 'Entry claim only' })),
+          fBox('Base Multiple', formatMult(row.base_multiple, 4), srcLabel),
+          fBox('Growth Mult', formatMult(row.growth_multiplier, 4), `7d: ${formatPct(row.change_7d)}`, '', 'num'),
+          fBox('Maturity Mult', formatMult(row.maturity_multiplier, 4), `eff. ${calc.effectiveAge}d / 1095d`, '', 'num'),
+          fBox('Implied Value', formatUsd(row.implied_value_usd), 'Entry claim only', ' result'),
         ),
         el('div', {
           class: 'equation-line num',
-          text: `${formatUsd(row.tvl_usd)} × ${formatMult(row.base_multiple, 4)} × ${formatMult(row.growth_multiplier, 4)} × ${formatMult(row.maturity_multiplier, 4)} = ${usdWhole.format(row.implied_value_usd)}`,
+          text: row.derivation || `${usdWhole.format(Math.round(row.tvl_usd))} × ${row.base_multiple.toFixed(4)} × ${row.growth_multiplier.toFixed(4)} × ${row.maturity_multiplier.toFixed(4)} = ${usdWhole.format(row.implied_value_usd)}`,
         }),
       ),
       el('section', { class: 'farm-section', 'aria-label': 'Protocol farm plan' },
         el('div', { class: 'section-bar' },
           el('h3', { text: `Concrete Farm Plan (${steps.length} Steps)` }),
-          el('span', { class: 'model-tag', text: 'Derived from TVL, category, chain & age' }),
+          el('span', { class: 'model-tag', text: 'Category, 7d growth, chains, TVL & age' }),
         ),
         el('ol', { class: 'step-list' }, ...steps.map((stepStr, idx) => {
           const parsed = parseFarmStep(stepStr);
-          return el('li', { class: 'step-card' },
+          const isTotal = stepStr.startsWith('Plan total:');
+          return el('li', { class: `step-card${isTotal ? ' step-total' : ''}` },
             el('span', { class: 'step-num num', text: String(idx + 1) }),
             el('div', { class: 'step-body' },
               el('p', { class: 'step-action', text: parsed.action }),
@@ -682,8 +633,7 @@
     if (state.view === 'pre-token' && state.watchlistOnly) p.set('wl', '1');
     if (state.selectedSlug) p.set('p', state.selectedSlug);
     const qs = p.toString();
-    const target = qs ? `#${qs}` : window.location.pathname + window.location.search;
-    window.history?.replaceState?.(null, '', target);
+    window.history?.replaceState?.(null, '', qs ? `#${qs}` : window.location.pathname + window.location.search);
   }
 
   function syncControls() {
@@ -719,8 +669,16 @@
     writeHash();
   }
 
+  function setView(next) {
+    if (state.view === next) return;
+    state.view = next;
+    closeProtocolDetail();
+    syncControls();
+    render();
+  }
+
   function init() {
-    dom.metaVersion.textContent = DATA.model_version || 'calibrated-3';
+    dom.metaVersion.textContent = DATA.model_version || 'calibrated-4';
     dom.metaAsof.textContent = DATA.as_of || '--';
     dom.metaFloor.textContent = formatUsd(DATA.floor_usd);
     dom.countPre.textContent = String(DATA.board_size || DATA.rows.length);
@@ -733,20 +691,8 @@
     render();
     if (state.selectedSlug) openProtocolDetail(state.selectedSlug);
 
-    dom.btnPre.addEventListener('click', () => {
-      if (state.view === 'pre-token') return;
-      state.view = 'pre-token';
-      closeProtocolDetail();
-      syncControls();
-      render();
-    });
-    dom.btnLive.addEventListener('click', () => {
-      if (state.view === 'live') return;
-      state.view = 'live';
-      closeProtocolDetail();
-      syncControls();
-      render();
-    });
+    dom.btnPre.addEventListener('click', () => setView('pre-token'));
+    dom.btnLive.addEventListener('click', () => setView('live'));
     dom.search.addEventListener('input', () => { state.query = dom.search.value; render(); });
     dom.category.addEventListener('change', () => { state.category = dom.category.value; render(); });
     dom.chain.addEventListener('change', () => { state.chain = dom.chain.value; render(); });

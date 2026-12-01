@@ -1,10 +1,12 @@
-// Token Radar entrypoint (Node 22, standard library only, zero network calls).
+// Token Radar entrypoint — calibrated-4 (Node 22, standard library only, zero network calls).
 //
-// Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), calibrates category
-// and global mcap/TVL multiples from the snapshot's live-token comparables, scores the watchlist
-// plus every rankable pre-token protocol below the watchlist floor, and writes:
-//   - /output/board.json     (complete ranked board + calibration metadata)
-//   - /output/data.js        (window.RADAR payload for the static dashboard)
+// Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), calibrates 3-tier
+// median mcap/TVL multiples (category -> sibling -> global; median kept over trimmed means per
+// 5-fold CV backtest), computes per-row valuation derivations and 7-step farm plans differentiated
+// by category, 7d growth band, chain count, TVL band, and age (with per-plan totals), runs the
+// in-process 5-fold calibration backtest, and writes:
+//   - /output/board.json     (complete ranked board + calibration + backtest metadata)
+//   - /output/data.js        (window.RADAR payload with backtest & derivations for the dashboard)
 //   - /output/dashboard/     (copied static dashboard assets)
 //   - /output/screenshots/   (copied dashboard screenshots)
 //   - /output/dossier.json   (canonical make.fun dossier via vendor/makefun-board.ts)
@@ -72,7 +74,7 @@ if (!existsSync(inputFile)) {
 const outDir = cliArg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
 
 const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
-const { board, calibration, radar } = buildRadar(snapshot);
+const { board, calibration, backtest, radar } = buildRadar(snapshot);
 
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
@@ -86,6 +88,7 @@ const boardPayload = {
   as_of: snapshot.as_of,
   model_version: MODEL_VERSION,
   calibration,
+  backtest,
   rows: board,
 };
 writeFileSync(join(outDir, 'board.json'), `${JSON.stringify(boardPayload)}\n`);
@@ -114,8 +117,10 @@ const dossierBytes = buildDossier(outDir, {
 writeFileSync(join(outDir, 'dossier.json'), dossierBytes);
 
 const calibratedCategoryCount = Object.keys(calibration.category_multiples).length;
+const biasSign = backtest.median_bias_pct >= 0 ? '+' : '';
 process.stdout.write(
   `token radar (${MODEL_VERSION}): ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ${board.length} ranked rows (${radar.early_size} early, ${radar.live_size} live separate)\n` +
     `token radar: calibrated global multiple ${calibration.global_multiple}x (${calibration.global_count} live comparables) + ${calibratedCategoryCount} category multiples (n>=${calibration.min_category_comparables})\n` +
+    `token radar: backtest (${backtest.folds}-fold CV, n=${backtest.n}, ${backtest.estimator}): MdAPE ${backtest.mdape_pct.toFixed(2)}%, median bias ${biasSign}${backtest.median_bias_pct.toFixed(2)}%, Spearman rho=${backtest.spearman.toFixed(4)}\n` +
     `token radar: wrote ${join(outDir, 'board.json')}, ${join(outDir, 'data.js')}, ${join(outDir, 'dashboard')} (${dashFiles.length} files), ${join(outDir, 'screenshots')} (${shotFiles.length} images), ${join(outDir, 'dossier.json')} (${dossierBytes.length} bytes)\n`,
 );
