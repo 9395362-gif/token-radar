@@ -1,8 +1,9 @@
-// Token Radar entrypoint — calibrated-4 (Node 22, standard library only, zero network calls).
+// Token Radar entrypoint — calibrated-5 (Node 22+, standard library only, zero network calls).
 //
-// Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), calibrates 3-tier
-// median mcap/TVL multiples (category -> sibling -> global; median kept over trimmed means per
-// 5-fold CV backtest), computes per-row valuation derivations and 7-step farm plans differentiated
+// Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), calibrates a
+// log-log Huber-Ridge power-law model (alpha0 + beta*(ln TVL - mean) + gamma_group; Huber IRLS
+// delta=1.345, Ridge lambda=10 on category -> sibling -> global intercepts, no growth/maturity
+// adjustments), computes per-row valuation derivations and 7-step farm plans differentiated
 // by category, 7d growth band, chain count, TVL band, and age (with per-plan totals), runs the
 // in-process 5-fold calibration backtest, and writes:
 //   - /output/board.json     (complete ranked board + calibration + backtest metadata)
@@ -116,11 +117,12 @@ const dossierBytes = buildDossier(outDir, {
 });
 writeFileSync(join(outDir, 'dossier.json'), dossierBytes);
 
-const calibratedCategoryCount = Object.keys(calibration.category_multiples).length;
+const calibratedCategoryCount = Object.keys(calibration.category_multipliers).length;
+const calibratedSiblingCount = Object.keys(calibration.sibling_multipliers).length;
 const biasSign = backtest.median_bias_pct >= 0 ? '+' : '';
 process.stdout.write(
   `token radar (${MODEL_VERSION}): ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} watchlist, ${board.length} ranked rows (${radar.early_size} early, ${radar.live_size} live separate)\n` +
-    `token radar: calibrated global multiple ${calibration.global_multiple}x (${calibration.global_count} live comparables) + ${calibratedCategoryCount} category multiples (n>=${calibration.min_category_comparables})\n` +
+    `token radar: calibrated log-log Huber-Ridge (alpha0=${calibration.alpha0.toFixed(4)}, beta=${calibration.beta.toFixed(4)}, mean_ln_tvl=${calibration.mean_log_tvl.toFixed(4)}, ref=${calibration.reference_multiple}x, lambda=${calibration.ridge_lambda}, n=${calibration.global_count} live comparables, ${calibratedCategoryCount} cat + ${calibratedSiblingCount} sib intercepts)\n` +
     `token radar: backtest (${backtest.folds}-fold CV, n=${backtest.n}, ${backtest.estimator}): MdAPE ${backtest.mdape_pct.toFixed(2)}%, median bias ${biasSign}${backtest.median_bias_pct.toFixed(2)}%, Spearman rho=${backtest.spearman.toFixed(4)}\n` +
     `token radar: wrote ${join(outDir, 'board.json')}, ${join(outDir, 'data.js')}, ${join(outDir, 'dashboard')} (${dashFiles.length} files), ${join(outDir, 'screenshots')} (${shotFiles.length} images), ${join(outDir, 'dossier.json')} (${dossierBytes.length} bytes)\n`,
 );

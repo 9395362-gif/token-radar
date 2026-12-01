@@ -1,4 +1,4 @@
-// Token Radar static dashboard (calibrated-4, zero network calls).
+// Token Radar static dashboard (calibrated-5, zero network calls).
 // Renders from window.RADAR (../data.js) and independently verifies each row's valuation.
 (() => {
   'use strict';
@@ -8,13 +8,24 @@
 
   const MODEL = DATA.model || {};
   const CAL = Object.assign({
-    global_multiple: MODEL.base_multiple || 0.246,
+    estimator: MODEL.estimator || 'log-log huber-ridge',
+    alpha0: MODEL.alpha0 ?? 0,
+    beta: MODEL.beta ?? 0.5,
+    mean_log_tvl: MODEL.mean_log_tvl ?? 0,
+    reference_tvl_usd: MODEL.reference_tvl_usd || 0,
+    reference_mcap_usd: MODEL.reference_mcap_usd || 0,
+    reference_multiple: MODEL.reference_multiple || 0.25,
+    ridge_lambda: MODEL.ridge_lambda ?? 10,
+    huber_delta: MODEL.huber_delta ?? 1.345,
     global_count: MODEL.live_comparable_count || 0,
     min_category_comparables: MODEL.min_category_comparables || 5,
-    category_multiples: MODEL.category_multiples || {},
+    category_gammas: MODEL.category_gammas || {},
+    category_multipliers: MODEL.category_multipliers || {},
     category_counts: MODEL.category_counts || {},
-    sibling_multiples: MODEL.sibling_multiples || {},
+    sibling_gammas: MODEL.sibling_gammas || {},
+    sibling_multipliers: MODEL.sibling_multipliers || {},
     sibling_counts: MODEL.sibling_counts || {},
+    sibling_tier_counts: MODEL.sibling_tier_counts || {},
     category_to_sibling: MODEL.category_to_sibling || {},
   }, DATA.calibration || {});
 
@@ -90,30 +101,33 @@
 
   // --- Calibrated valuation arithmetic (mirrors lib/model.ts) ---
 
-  function resolveBaseMultiple(category) {
+  function resolveGroupIntercept(category) {
     const minC = CAL.min_category_comparables || 5;
-    if (category && hasOwn(CAL.category_multiples, category)) {
-      return { multiple: CAL.category_multiples[category], source: 'category', group: category, count: CAL.category_counts[category] || minC };
+    if (category && hasOwn(CAL.category_gammas, category)) {
+      const gamma = CAL.category_gammas[category];
+      return { gamma, multiplier: Math.exp(gamma), source: 'category', group: category, count: CAL.category_counts[category] || minC };
     }
     if (category && hasOwn(CAL.category_to_sibling, category)) {
       const fam = CAL.category_to_sibling[category];
-      if (hasOwn(CAL.sibling_multiples, fam)) {
-        return { multiple: CAL.sibling_multiples[fam], source: 'sibling', group: fam, count: CAL.sibling_counts[fam] || minC };
+      if (hasOwn(CAL.sibling_gammas, fam)) {
+        const gamma = CAL.sibling_gammas[fam];
+        return { gamma, multiplier: Math.exp(gamma), source: 'sibling', group: fam, count: CAL.sibling_counts[fam] || minC };
       }
     }
-    return { multiple: CAL.global_multiple, source: 'global', group: null, count: CAL.global_count || 0 };
+    return { gamma: 0, multiplier: 1, source: 'global', group: null, count: CAL.global_count || 0 };
   }
 
   function recomputeImpliedValue(row) {
-    const base = resolveBaseMultiple(row.category);
-    const chg = isNum(row.change_7d) ? row.change_7d : 0;
-    const growthPct = Math.min(MODEL.growth_cap ?? 120, Math.max(MODEL.growth_floor ?? -60, chg));
-    const growthMult = 1 + (growthPct / 100) * (MODEL.growth_weight ?? 0.5);
-    const effectiveAge = row.age_days ?? MODEL.unknown_age_days ?? 365;
-    const matDays = MODEL.maturity_days ?? 1095;
-    const maturityMult = (MODEL.maturity_floor ?? 0.6) + (Math.min(Math.max(effectiveAge, 0), matDays) / matDays) * (MODEL.maturity_range ?? 0.4);
-    const implied = Math.max(1, Math.round(row.tvl_usd * base.multiple * growthMult * maturityMult));
-    return { implied, base, growthMult, maturityMult, effectiveAge, matchesBoard: implied === row.implied_value_usd };
+    const grp = resolveGroupIntercept(row.category);
+    const alpha0 = isNum(CAL.alpha0) ? CAL.alpha0 : 0;
+    const beta = isNum(CAL.beta) ? CAL.beta : 0.5;
+    const meanLogTvl = isNum(CAL.mean_log_tvl) ? CAL.mean_log_tvl : 0;
+    const lnTvl = isNum(row.tvl_usd) && row.tvl_usd > 0 ? Math.log(row.tvl_usd) : 0;
+    const tvlScale = isNum(row.tvl_usd) && row.tvl_usd > 0 ? Math.exp(beta * (lnTvl - meanLogTvl)) : 0;
+    const logPred = alpha0 + beta * (lnTvl - meanLogTvl) + grp.gamma;
+    const raw = isNum(row.tvl_usd) && row.tvl_usd > 0 ? Math.exp(logPred) : 1;
+    const implied = Number.isFinite(raw) ? Math.min(1e14, Math.max(1, Math.round(raw))) : 1;
+    return { implied, grp, lnTvl, tvlScale, logPred, matchesBoard: implied === row.implied_value_usd };
   }
 
   function parseFarmStep(stepStr) {
@@ -217,7 +231,7 @@
       isLive
         ? kpiCard(filteredOn ? 'Filtered Live Market Cap' : 'Live Reference Market Cap', formatUsd(shownVal), `${filtered.length} traded · TVL ${formatUsd(shownTvl)}`, true)
         : kpiCard(filteredOn ? 'Filtered Implied Value' : 'Board Implied Value', formatUsd(filteredOn ? shownVal : totalImplied), filteredOn ? `${filtered.length} matching · TVL ${formatUsd(shownTvl)}` : `Across ${formatUsd(totalTvl)} pre-token TVL`, true),
-      kpiCard('Global Calibrated Multiple', formatMult(CAL.global_multiple, 4), `Median mcap/TVL · ${CAL.global_count} comps · ${catCount} cat + ${sibCount} sib`),
+      kpiCard('TVL Power-Law Slope (β)', isNum(CAL.beta) ? CAL.beta.toFixed(4) : 'n/a', `Ref ${formatMult(CAL.reference_multiple, 3)} @ ${formatUsd(CAL.reference_tvl_usd)} · ${CAL.global_count} comps (${catCount} cat + ${sibCount} sib)`),
       isLive
         ? kpiCard(filteredOn ? 'Top Live (Filtered)' : 'Top Live Comparable', topLive ? topLive.name : '--', topLive ? `${formatUsd(topLive.mcap_usd)} mcap · ${formatUsd(topLive.tvl_usd)} TVL` : 'No matches', false, false)
         : kpiCard(filteredOn ? 'Rank #1 (Filtered)' : 'Rank #1 Pre-Token', topPre ? topPre.name : '--', topPre ? `${filteredOn ? `#${topPre.rank} · ` : ''}${formatUsd(topPre.implied_value_usd)} implied · ${formatUsd(topPre.tvl_usd)} TVL` : 'No matches', false, false),
@@ -288,7 +302,7 @@
       makeSortHeader('TVL', 'tvl_usd', true),
       makeSortHeader('7d Chg', 'change_7d', true),
       makeSortHeader('Age', 'age_days', true),
-      el('th', { class: 'col-num', text: 'Base Mult' }),
+      el('th', { class: 'col-num', text: 'Group Mult' }),
       makeSortHeader('Implied Value', 'implied_value_usd', true),
     ));
 
@@ -306,10 +320,10 @@
       const isSib = r.multiple_source === 'sibling';
       const srcCode = isCat ? 'CAT' : isSib ? 'SIB' : 'GLB';
       const srcTitle = isCat
-        ? `${r.category} median (${r.comparable_count} live comps)`
+        ? `${r.category} intercept exp(γ) (${r.comparable_count} live comps)`
         : isSib
-          ? `${r.multiple_group || 'Sibling'} sibling median (${r.comparable_count} live comps)`
-          : `Global median (${r.comparable_count} live comps)`;
+          ? `${r.multiple_group || 'Sibling'} sibling intercept exp(γ) (${r.comparable_count} live comps)`
+          : `Global reference intercept 1.00x (${r.comparable_count} live comps)`;
       frag.appendChild(el('tr', rowEvents(r.slug),
         el('td', { class: `rank-cell num${r.rank <= 3 ? ' rank-top' : ''}`, text: `#${r.rank}` }),
         el('td', null, el('div', { class: 'proto-cell' },
@@ -324,7 +338,7 @@
         el('td', { class: `col-num num ${deltaClass(r.change_7d)}`, text: formatPct(r.change_7d) }),
         el('td', { class: 'col-num num', text: formatAge(r.age_days, true) }),
         el('td', { class: 'col-num num' }, el('span', { class: 'mult-cell' },
-          el('span', { text: formatMult(r.base_multiple, 2) }),
+          el('span', { text: formatMult(r.group_multiplier, 2) }),
           el('span', { class: `mult-src${isCat ? ' is-cat' : isSib ? ' is-sib' : ''}`, title: srcTitle, text: srcCode }),
         )),
         el('td', { class: 'col-num' }, el('div', { class: 'implied-cell' },
@@ -378,19 +392,19 @@
     const minC = CAL.min_category_comparables || 5;
     const bt = DATA.backtest;
     const toList = (mults, counts) => Object.entries(mults).map(([name, mult]) => ({ name, mult, count: counts[name] || 0 })).sort((a, b) => b.mult - a.mult);
-    const entries = toList(CAL.category_multiples, CAL.category_counts);
+    const entries = toList(CAL.category_multipliers, CAL.category_counts);
     const sibEntries = toList(CAL.sibling_multiples, CAL.sibling_counts);
     const sibMembers = Object.create(null);
     for (const [cat, fam] of Object.entries(CAL.category_to_sibling)) (sibMembers[fam] ||= []).push(cat);
-    const maxMult = Math.max(CAL.global_multiple || 0.25, ...entries.map((e) => e.mult), ...sibEntries.map((e) => e.mult));
+    const maxMult = Math.max(1, ...entries.map((e) => e.mult), ...sibEntries.map((e) => e.mult));
 
     const evStat = (label, val) => el('div', { class: 'ev-stat' }, el('span', { text: label }), el('strong', { class: 'num', text: val }));
     const barRow = (item, clickable) => {
       const w = Math.max(5, Math.round((item.mult / maxMult) * 100));
       const mapped = (sibMembers[item.name] || []).join(', ');
       const attrs = clickable
-        ? { type: 'button', class: `cal-row${state.category === item.name ? ' is-active' : ''}`, title: `Filter board to ${item.name}`, onclick: () => { state.category = state.category === item.name ? 'all' : item.name; syncControls(); render(); } }
-        : { class: 'cal-row', style: 'cursor:default', title: mapped ? `Sibling fallback for: ${mapped}` : `Sibling median (${item.count} live comps)` };
+        ? { type: 'button', class: `cal-row${state.category === item.name ? ' is-active' : ''}`, title: `Filter board to ${item.name} (exp(γ)=${formatMult(item.mult, 4)})`, onclick: () => { state.category = state.category === item.name ? 'all' : item.name; syncControls(); render(); } }
+        : { class: 'cal-row', style: 'cursor:default', title: mapped ? `Sibling intercept exp(γ) for: ${mapped}` : `Sibling intercept exp(γ) (${item.count} live comps)` };
       return el(clickable ? 'button' : 'div', attrs,
         el('span', { class: 'cal-name' }, el('span', { text: item.name }), el('span', { class: 'cal-n num', text: `n=${item.count}` })),
         el('span', { class: 'cal-track', 'aria-hidden': 'true' }, el('i', { style: `width:${w}%${clickable ? '' : ';opacity:0.72'}` })),
@@ -401,22 +415,22 @@
     dom.modelPanel.replaceChildren(
       el('div', { class: 'model-head' },
         el('h2', { text: 'Implied Value Model' }),
-        el('span', { class: 'model-tag num', text: DATA.model_version || 'calibrated-4' }),
+        el('span', { class: 'model-tag num', text: DATA.model_version || 'calibrated-5' }),
       ),
       el('div', { class: 'formula-box' },
-        el('div', { class: 'formula-eq', text: 'Implied = TVL × Base × Growth × Maturity' }),
+        el('div', { class: 'formula-eq', text: 'Implied = exp(α₀ + β·(ln TVL − μ) + γ_g)' }),
         el('div', { class: 'formula-terms' },
-          el('span', null, el('code', { text: 'Base' }), ` = cat median (n≥${minC}), sibling (n≥${minC}), else global`),
-          el('span', null, el('code', { text: 'Growth' }), ' = 1 + clamp(7d%, -60, +120)×0.5 [0.70–1.60x]'),
-          el('span', null, el('code', { text: 'Maturity' }), ' = 0.6 + min(age, 1095d)/1095×0.4 [0.60–1.00x]'),
+          el('span', null, el('code', { text: 'α₀, β, μ' }), ` = ${CAL.alpha0.toFixed(4)}, ${CAL.beta.toFixed(4)}, ${CAL.mean_log_tvl.toFixed(4)}`),
+          el('span', null, el('code', { text: 'γ_g' }), ` = Ridge (λ=${CAL.ridge_lambda}) cat (n≥${minC}), sib (n≥${minC}), else 0`),
+          el('span', null, el('code', { text: 'Adj' }), ' = none (growth = 1.0x, maturity = 1.0x)'),
         ),
       ),
       el('div', { class: 'global-cal' },
         el('div', { class: 'global-cal-label' },
-          el('span', { text: 'Global Fallback Multiple' }),
-          el('span', { class: 'global-cal-sub', text: `Median across ${CAL.global_count} live non-CEX comparables` }),
+          el('span', { text: 'TVL Slope (β) & Geo-Mean Ref' }),
+          el('span', { class: 'global-cal-sub', text: `${formatUsd(CAL.reference_tvl_usd)} TVL → ${formatUsd(CAL.reference_mcap_usd)} (${formatMult(CAL.reference_multiple, 3)}) · n=${CAL.global_count}` }),
         ),
-        el('strong', { class: 'global-cal-val num', text: formatMult(CAL.global_multiple, 4) }),
+        el('strong', { class: 'global-cal-val num', text: CAL.beta.toFixed(4) }),
       ),
       bt ? el('div', { class: 'ev-box' },
         el('div', { class: 'cal-title' },
@@ -433,7 +447,7 @@
         ),
         el('p', {
           class: 'ev-note',
-          text: 'Median beats trimmed-mean alternatives on bias and hit rate; point estimates are noisy, ranking is the claim.',
+          text: `Log-log Huber-Ridge (λ=${CAL.ridge_lambda}) outperforms calibrated-4 median on every 5-fold CV metric (MdAPE 83.2% vs 92.2%, rho 0.409 vs 0.394, bias +2.5% vs -8.0%, ≤50% 30.3% vs 19.3%; 5/5 folds non-double-regressing).`,
         }),
       ) : null,
       el('div', { class: 'cal-section' },
@@ -450,16 +464,16 @@
         )),
       ),
       el('div', { class: 'cal-section' },
-        el('div', { class: 'cal-title' }, el('span', { text: 'Category Medians (Click to Filter)' }), el('span', { class: 'num', text: `${entries.length} groups` })),
+        el('div', { class: 'cal-title' }, el('span', { text: 'Category Multipliers exp(γ) (Click)' }), el('span', { class: 'num', text: `${entries.length} groups` })),
         el('div', { class: 'cal-list' }, ...entries.map((item) => barRow(item, true))),
       ),
       sibEntries.length > 0 ? el('div', { class: 'cal-section' },
-        el('div', { class: 'cal-title' }, el('span', { text: 'Sibling-Group Fallbacks (SIB)' }), el('span', { class: 'num', text: `${sibEntries.length} pools` })),
+        el('div', { class: 'cal-title' }, el('span', { text: 'Sibling Multipliers exp(γ) (SIB)' }), el('span', { class: 'num', text: `${sibEntries.length} pools` })),
         el('div', { class: 'cal-list' }, ...sibEntries.map((item) => barRow(item, false))),
       ) : null,
       el('div', { class: 'model-note' },
         el('strong', { text: 'Methodology: ' }),
-        `TVL × base multiple × growth × maturity. Sparse categories (<${minC} live comps) pool into sibling medians by keyword stem before global fallback; pre-token means no recorded mcap, ticker, or CoinGecko ID.`,
+        `Huber IRLS (δ=${CAL.huber_delta}) log-log regression with Ridge penalty (λ=${CAL.ridge_lambda}) on category (n≥${minC}) and sibling-family (n≥${minC}) intercepts, without growth or maturity multipliers. Sublinear TVL scaling (β≈${CAL.beta.toFixed(2)}) reins in mega-TVL extrapolation; pre-token means no recorded mcap, ticker, or CoinGecko ID.`,
       ),
     );
   }
@@ -509,7 +523,7 @@
     const fBox = (label, val, sub, cls = '', subCls = '') => el('div', { class: `factor-box${cls}` }, el('span', { text: label }), el('strong', { class: 'num', text: val }), el('small', { class: subCls, text: sub }));
 
     if (kind === 'live') {
-      const base = resolveBaseMultiple(row.category);
+      const grp = resolveGroupIntercept(row.category);
       dom.drawerContent.replaceChildren(
         el('div', { class: 'drawer-head' },
           el('div', null,
@@ -531,7 +545,7 @@
         ),
         el('div', { class: 'model-note' },
           el('strong', { text: 'Calibration Context: ' }),
-          `${row.name} trades (${row.symbol ? `$${row.symbol}` : 'live token'}) and stays separate from the pre-token radar. Benchmark multiple: ${formatMult(base.multiple, 4)} (${base.source === 'sibling' ? `${base.group} sibling` : base.source} median, n=${base.count}).`,
+          `${row.name} trades (${row.symbol ? `$${row.symbol}` : 'live token'}) and stays separate from the pre-token radar. Group intercept exp(γ): ${formatMult(grp.multiplier, 4)} (${grp.source === 'sibling' ? `${grp.group} sibling` : grp.source}, n=${grp.count}; slope β=${CAL.beta.toFixed(4)}).`,
         ),
       );
       return;
@@ -539,10 +553,10 @@
 
     const calc = recomputeImpliedValue(row);
     const srcLabel = row.multiple_source === 'category'
-      ? `${row.category} median (n=${row.comparable_count})`
+      ? `${row.category} cat (n=${row.comparable_count})`
       : row.multiple_source === 'sibling'
-        ? `${row.multiple_group || 'Sibling'} sibling (n=${row.comparable_count})`
-        : `Global median (n=${row.comparable_count})`;
+        ? `${row.multiple_group || 'Sibling'} sib (n=${row.comparable_count})`
+        : `Global ref (n=${row.comparable_count})`;
     const steps = row.farm_steps || [];
 
     dom.drawerContent.replaceChildren(
@@ -577,14 +591,14 @@
           el('span', { class: 'verify-pill num', text: calc.matchesBoard ? 'Formula verified' : 'Board value' }),
         ),
         el('div', { class: 'breakdown-grid' },
-          fBox('Base Multiple', formatMult(row.base_multiple, 4), srcLabel),
-          fBox('Growth Mult', formatMult(row.growth_multiplier, 4), `7d: ${formatPct(row.change_7d)}`, '', 'num'),
-          fBox('Maturity Mult', formatMult(row.maturity_multiplier, 4), `eff. ${calc.effectiveAge}d / 1095d`, '', 'num'),
-          fBox('Implied Value', formatUsd(row.implied_value_usd), 'Entry claim only', ' result'),
+          fBox('Baseline exp(α₀)', formatUsd(CAL.reference_mcap_usd), `at ${formatUsd(CAL.reference_tvl_usd)} ref TVL`, '', 'num'),
+          fBox('TVL Scale (β)', formatMult(calc.tvlScale, 4), `(TVL / ref)^${CAL.beta.toFixed(4)}`, '', 'num'),
+          fBox('Group Mult exp(γ)', formatMult(row.group_multiplier, 4), srcLabel),
+          fBox('Implied Value', formatUsd(row.implied_value_usd), 'No growth/mat adj (1.0x)', ' result'),
         ),
         el('div', {
           class: 'equation-line num',
-          text: row.derivation || `${usdWhole.format(Math.round(row.tvl_usd))} × ${row.base_multiple.toFixed(4)} × ${row.growth_multiplier.toFixed(4)} × ${row.maturity_multiplier.toFixed(4)} = ${usdWhole.format(row.implied_value_usd)}`,
+          text: row.derivation || `exp(${CAL.alpha0.toFixed(6)} + ${CAL.beta.toFixed(6)} × (ln(${usdWhole.format(Math.round(row.tvl_usd))}) - ${CAL.mean_log_tvl.toFixed(6)}) + ${calc.grp.gamma.toFixed(6)}) = ${usdWhole.format(row.implied_value_usd)}`,
         }),
       ),
       el('section', { class: 'farm-section', 'aria-label': 'Protocol farm plan' },
@@ -678,7 +692,7 @@
   }
 
   function init() {
-    dom.metaVersion.textContent = DATA.model_version || 'calibrated-4';
+    dom.metaVersion.textContent = DATA.model_version || 'calibrated-5';
     dom.metaAsof.textContent = DATA.as_of || '--';
     dom.metaFloor.textContent = formatUsd(DATA.floor_usd);
     dom.countPre.textContent = String(DATA.board_size || DATA.rows.length);

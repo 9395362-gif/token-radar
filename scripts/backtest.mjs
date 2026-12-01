@@ -1,10 +1,11 @@
-// Calibration backtest for Token Radar's hierarchical mcap/TVL valuation model.
+// Calibration backtest for Token Radar's log-log Huber-Ridge valuation model (calibrated-5).
 // Node 22+ standard library only, zero network calls, zero hardcoded protocol names.
 //
 // Evaluates 5-fold cross-validation (deterministic fold = index % 5 in slug code-unit order)
 // over all live-token non-CEX comparables (mcap_usd > 0, tvl_usd > 0, category != 'CEX'),
-// comparing three multiple estimators (median, 10% trimmed mean, 25% trimmed mean / IQM),
-// each with and without the growth and maturity multipliers from lib/model.ts.
+// evaluating the primary `loglog_huber_ridge` estimator from lib/model.ts alongside legacy
+// hierarchical mcap/TVL ratio baselines (median, 10% trimmed mean, 25% trimmed mean / IQM),
+// each with and without the legacy calibrated-4 growth and maturity adjustments.
 //
 // Usage:
 //   node scripts/backtest.mjs [--input <snapshot.json|dir>] [--output <results.json>]
@@ -13,15 +14,20 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  BACKTEST_FOLDS,
+  HUBER_DELTA,
   MIN_CATEGORY_COMPARABLES,
   MODEL_VERSION,
+  RIDGE_LAMBDA,
+  ageDays,
+  backtestCalibration,
   buildModelConfig,
   calibrateMultiples,
   matchSiblingFamily,
   median,
   parseSnapshot,
-  resolveBaseMultiple,
   scoreProtocol,
+  spearmanCorrelation,
 } from '../lib/model.ts';
 
 const SCRIPT_DIR = fileURLToPath(new URL('.', import.meta.url));
@@ -31,7 +37,16 @@ const DEFAULT_OUTPUT = join(SCRIPT_DIR, 'backtest-results.json');
 
 const FALLBACK_BASE_MULTIPLE = 0.25;
 const MAX_IMPLIED_VALUE_USD = 100_000_000_000_000;
-const FOLDS = 5;
+const FOLDS = BACKTEST_FOLDS;
+
+// Legacy calibrated-4 adjustment constants (kept strictly for reference comparison rows).
+const LEGACY_GROWTH_WEIGHT = 0.5;
+const LEGACY_GROWTH_FLOOR = -60;
+const LEGACY_GROWTH_CAP = 120;
+const LEGACY_MATURITY_FLOOR = 0.6;
+const LEGACY_MATURITY_RANGE = 0.4;
+const LEGACY_MATURITY_DAYS = 1095;
+const LEGACY_UNKNOWN_AGE_DAYS = 365;
 
 /** Parse `--name value` or `--name=value` from process.argv, returning fallback if absent. */
 function cliArg(name, fallback) {
@@ -61,44 +76,6 @@ function mean(values) {
   return sum / values.length;
 }
 
-/** Assign 1-based average ranks (midranks) with exact tie handling. */
-function averageRanks(values) {
-  const n = values.length;
-  const indexed = values.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v || a.i - b.i);
-  const ranks = new Array(n);
-  let i = 0;
-  while (i < n) {
-    let j = i;
-    while (j + 1 < n && indexed[j + 1].v === indexed[i].v) j++;
-    const avgRank = (i + j) / 2 + 1;
-    for (let k = i; k <= j; k++) ranks[indexed[k].i] = avgRank;
-    i = j + 1;
-  }
-  return ranks;
-}
-
-/** Spearman rank correlation rho between two equal-length arrays (Pearson on midranks). */
-function spearmanCorrelation(xs, ys) {
-  const n = xs.length;
-  if (n < 2 || ys.length !== n) return 0;
-  const rx = averageRanks(xs);
-  const ry = averageRanks(ys);
-  const mx = mean(rx);
-  const my = mean(ry);
-  let num = 0;
-  let dx2 = 0;
-  let dy2 = 0;
-  for (let i = 0; i < n; i++) {
-    const dx = rx[i] - mx;
-    const dy = ry[i] - my;
-    num += dx * dy;
-    dx2 += dx * dx;
-    dy2 += dy * dy;
-  }
-  const denom = Math.sqrt(dx2 * dy2);
-  return denom === 0 ? 0 : num / denom;
-}
-
 /**
  * Symmetric trimmed mean removing floor(n * trimFraction) values from each tail
  * (standard definition matching R mean(x, trim=alpha) and scipy.stats.trim_mean).
@@ -112,12 +89,8 @@ function trimmedMean(values, trimFraction) {
   return mean(sorted.slice(k, sorted.length - k));
 }
 
-/**
- * Parameterized version of calibrateMultiples from lib/model.ts that accepts any
- * location estimator (median, trimmed mean, etc.) while preserving the exact same
- * 3-tier hierarchy (category n>=5, sibling family n>=5, global fallback) and round4().
- */
-function calibrateWithEstimator(trainProtocols, estimatorFn, minComparables = MIN_CATEGORY_COMPARABLES) {
+/** Legacy calibrated-4 3-tier hierarchical ratio calibrator (category n>=5, sibling n>=5, global). */
+function calibrateLegacyRatio(trainProtocols, estimatorFn, minComparables = MIN_CATEGORY_COMPARABLES) {
   const allRatios = [];
   const byCategory = new Map();
   const bySibling = new Map();
@@ -198,12 +171,33 @@ function calibrateWithEstimator(trainProtocols, estimatorFn, minComparables = MI
   };
 }
 
-/** Verify our parameterized calibrator exactly matches lib/model.ts calibrateMultiples for median. */
-function assertMatchesModelCalibration(trainProtocols, snapshot, customCal) {
-  const refCal = calibrateMultiples({ ...snapshot, protocols: trainProtocols }, MIN_CATEGORY_COMPARABLES);
-  if (JSON.stringify(refCal) !== JSON.stringify(customCal)) {
-    throw new Error('Internal consistency error: median calibrator diverged from lib/model.ts calibrateMultiples');
+/** Legacy 3-tier multiple lookup for reference comparison rows. */
+function resolveLegacyMultiple(category, cal) {
+  if (category !== null && Object.prototype.hasOwnProperty.call(cal.category_multiples, category)) {
+    return { multiple: cal.category_multiples[category], source: 'category' };
   }
+  if (category !== null) {
+    const fam = Object.prototype.hasOwnProperty.call(cal.category_to_sibling, category)
+      ? cal.category_to_sibling[category]
+      : matchSiblingFamily(category);
+    if (fam !== null && Object.prototype.hasOwnProperty.call(cal.sibling_multiples, fam)) {
+      return { multiple: cal.sibling_multiples[fam], source: 'sibling' };
+    }
+  }
+  return { multiple: cal.global_multiple, source: 'global' };
+}
+
+/** Legacy calibrated-4 growth * maturity adjustment multiplier for reference comparison rows. */
+function legacyAdjustmentMultiplier(p, asOf) {
+  const age = ageDays(asOf, p.listed_at);
+  const rawGrowth = typeof p.change_7d === 'number' && Number.isFinite(p.change_7d) ? p.change_7d : 0;
+  const growthPct = Math.min(LEGACY_GROWTH_CAP, Math.max(LEGACY_GROWTH_FLOOR, rawGrowth));
+  const growthMult = 1 + (growthPct / 100) * LEGACY_GROWTH_WEIGHT;
+  const effectiveAge = age ?? LEGACY_UNKNOWN_AGE_DAYS;
+  const maturityMult =
+    LEGACY_MATURITY_FLOOR +
+    (Math.min(Math.max(effectiveAge, 0), LEGACY_MATURITY_DAYS) / LEGACY_MATURITY_DAYS) * LEGACY_MATURITY_RANGE;
+  return growthMult * maturityMult;
 }
 
 /** Summarize prediction/actual pairs into evaluation metrics (error metrics on 0-100 % scale, Spearman in [-1, 1]). */
@@ -274,33 +268,116 @@ for (let i = 0; i < comparables.length; i++) {
   folds[i % FOLDS].push(comparables[i]);
 }
 
-const ESTIMATORS = [
+const estimatorResults = {};
+
+// ---------------------------------------------------------------- Primary: Log-log Huber-Ridge (calibrated-5)
+{
+  const allPairs = [];
+  const tierCounts = { category: 0, sibling: 0, global: 0 };
+  const byTierPairs = { category: [], sibling: [], global: [] };
+  const perFold = [];
+
+  for (let f = 0; f < FOLDS; f++) {
+    const testSet = folds[f];
+    const trainSet = [];
+    for (let j = 0; j < FOLDS; j++) {
+      if (j !== f) trainSet.push(...folds[j]);
+    }
+
+    const cal = calibrateMultiples({ ...snapshot, protocols: trainSet }, MIN_CATEGORY_COMPARABLES);
+    const model = buildModelConfig(cal);
+    const foldPairs = [];
+
+    for (const p of testSet) {
+      const actual = p.mcap_usd;
+      const val = scoreProtocol(p, snapshot.as_of, model);
+      const pair = { pred: val.implied_value_usd, actual };
+      foldPairs.push(pair);
+      allPairs.push(pair);
+      tierCounts[val.multiple_source] += 1;
+      byTierPairs[val.multiple_source].push(pair);
+    }
+
+    perFold.push({
+      fold: f,
+      train_n: trainSet.length,
+      test_n: testSet.length,
+      alpha0: round4(cal.alpha0),
+      beta: round4(cal.beta),
+      mean_log_tvl: round4(cal.mean_log_tvl),
+      reference_multiple: cal.reference_multiple,
+      category_count: Object.keys(cal.category_gammas).length,
+      sibling_count: Object.keys(cal.sibling_gammas).length,
+      metrics: summarizePredictions(foldPairs),
+    });
+  }
+
+  const agg = summarizePredictions(allPairs);
+  const inProcess = backtestCalibration(snapshot, FOLDS);
+  if (
+    agg.mdape_pct !== inProcess.mdape_pct ||
+    agg.mean_ape_pct !== inProcess.mean_ape_pct ||
+    agg.median_signed_error_pct !== inProcess.median_bias_pct ||
+    agg.within_25_pct !== inProcess.within_25_pct ||
+    agg.within_50_pct !== inProcess.within_50_pct ||
+    agg.spearman !== inProcess.spearman
+  ) {
+    throw new Error('Internal consistency error: backtest.mjs diverged from lib/model.ts backtestCalibration');
+  }
+
+  const fullCal = calibrateMultiples(snapshot, MIN_CATEGORY_COMPARABLES);
+  const byTier = {};
+  for (const tier of ['category', 'sibling', 'global']) {
+    byTier[tier] =
+      tierCounts[tier] > 0
+        ? { n: tierCounts[tier], metrics: summarizePredictions(byTierPairs[tier]) }
+        : { n: 0, metrics: null };
+  }
+
+  estimatorResults.loglog_huber_ridge = {
+    label: 'Log-log Huber-Ridge (current)',
+    is_primary: true,
+    ridge_lambda: RIDGE_LAMBDA,
+    huber_delta: HUBER_DELTA,
+    full_sample: {
+      alpha0: round4(fullCal.alpha0),
+      beta: round4(fullCal.beta),
+      mean_log_tvl: round4(fullCal.mean_log_tvl),
+      reference_tvl_usd: fullCal.reference_tvl_usd,
+      reference_mcap_usd: fullCal.reference_mcap_usd,
+      reference_multiple: fullCal.reference_multiple,
+      category_count: Object.keys(fullCal.category_gammas).length,
+      sibling_count: Object.keys(fullCal.sibling_gammas).length,
+    },
+    metrics: agg,
+    by_tier: byTier,
+    per_fold: perFold,
+  };
+}
+
+// ---------------------------------------------------------------- Reference baselines: Legacy hierarchical ratio estimators
+const LEGACY_ESTIMATORS = [
   {
     id: 'median',
-    label: 'Median (current)',
+    label: 'Median (calibrated-4 ref)',
     trim_fraction_per_tail: 0.5,
     fn: median,
-    verifyAgainstModel: true,
   },
   {
     id: 'trimmed_mean_10',
     label: '10% trimmed mean',
     trim_fraction_per_tail: 0.1,
     fn: (vals) => trimmedMean(vals, 0.1),
-    verifyAgainstModel: false,
   },
   {
     id: 'trimmed_mean_25',
     label: '25% trimmed mean (IQM)',
     trim_fraction_per_tail: 0.25,
     fn: (vals) => trimmedMean(vals, 0.25),
-    verifyAgainstModel: false,
   },
 ];
 
-const estimatorResults = {};
-
-for (const est of ESTIMATORS) {
+for (const est of LEGACY_ESTIMATORS) {
   const allWithAdj = [];
   const allWithoutAdj = [];
   const tierCounts = { category: 0, sibling: 0, global: 0 };
@@ -315,28 +392,22 @@ for (const est of ESTIMATORS) {
       if (j !== f) trainSet.push(...folds[j]);
     }
 
-    const cal = calibrateWithEstimator(trainSet, est.fn, MIN_CATEGORY_COMPARABLES);
-    if (est.verifyAgainstModel) {
-      assertMatchesModelCalibration(trainSet, snapshot, cal);
-    }
-    const model = buildModelConfig(cal);
-
+    const cal = calibrateLegacyRatio(trainSet, est.fn, MIN_CATEGORY_COMPARABLES);
     const foldWithAdj = [];
     const foldWithoutAdj = [];
 
     for (const p of testSet) {
       const actual = p.mcap_usd;
+      const base = resolveLegacyMultiple(p.category, cal);
+      const adj = legacyAdjustmentMultiplier(p, snapshot.as_of);
 
-      // Prediction WITH growth & maturity multipliers (exact scoreProtocol from lib/model.ts).
-      const val = scoreProtocol(p, snapshot.as_of, model);
-      const pairWith = { pred: val.implied_value_usd, actual };
+      const predWith = Math.min(MAX_IMPLIED_VALUE_USD, Math.max(1, Math.round(p.tvl_usd * base.multiple * adj)));
+      const pairWith = { pred: predWith, actual };
       foldWithAdj.push(pairWith);
       allWithAdj.push(pairWith);
 
-      // Prediction WITHOUT growth & maturity multipliers (TVL x base_multiple only).
-      const base = resolveBaseMultiple(p.category, model);
-      const rawPred = Math.min(MAX_IMPLIED_VALUE_USD, Math.max(1, Math.round(p.tvl_usd * base.multiple)));
-      const pairWithout = { pred: rawPred, actual };
+      const predWithout = Math.min(MAX_IMPLIED_VALUE_USD, Math.max(1, Math.round(p.tvl_usd * base.multiple)));
+      const pairWithout = { pred: predWithout, actual };
       foldWithoutAdj.push(pairWithout);
       allWithoutAdj.push(pairWithout);
 
@@ -357,11 +428,7 @@ for (const est of ESTIMATORS) {
     });
   }
 
-  const fullCal = calibrateWithEstimator(comparables, est.fn, MIN_CATEGORY_COMPARABLES);
-  if (est.verifyAgainstModel) {
-    assertMatchesModelCalibration(comparables, snapshot, fullCal);
-  }
-
+  const fullCal = calibrateLegacyRatio(comparables, est.fn, MIN_CATEGORY_COMPARABLES);
   const byTier = {};
   for (const tier of ['category', 'sibling', 'global']) {
     byTier[tier] =
@@ -388,15 +455,20 @@ for (const est of ESTIMATORS) {
 const results = {
   as_of: snapshot.as_of,
   model_version: MODEL_VERSION,
+  primary_estimator: 'loglog_huber_ridge',
   source: snapshot.source,
   units: 'error metrics (mdape_pct, mean_ape_pct, median_signed_error_pct) and within-band shares (within_25_pct, within_50_pct) are percentages on a 0-100 scale; spearman is rank correlation rho in [-1, 1]',
   methodology: {
+    primary_model:
+      'log(mcap) = alpha0 + beta * (log(tvl) - mean_log_tvl) + gamma_g(category); Huber IRLS (delta=1.345 x MAD scale, max 40 iters, tol 1e-8) with Ridge L2 penalty (0 on alpha0, 1e-8 on beta, lambda=10 on category/sibling intercepts); no growth/maturity adjustments',
     comparables_filter: 'mcap_usd > 0 && tvl_usd > 0 && category !== "CEX"',
     comparable_count: comparables.length,
     folds: FOLDS,
     split_rule: 'sorted by slug code-unit order; fold = index % 5',
     min_category_comparables: MIN_CATEGORY_COMPARABLES,
-    trimmed_mean_rule: 'symmetric tail trim removing floor(n * trim_fraction_per_tail) values from each tail',
+    ridge_lambda: RIDGE_LAMBDA,
+    huber_delta: HUBER_DELTA,
+    trimmed_mean_rule: 'symmetric tail trim removing floor(n * trim_fraction_per_tail) values from each tail (reference ratio baselines only)',
     spearman_rule: 'Pearson correlation on 1-based midranks (exact tie handling) across all held-out predicted vs actual market caps',
   },
   estimators: estimatorResults,
@@ -413,7 +485,7 @@ const fmtBias = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
 const fmtRho = (v) => v.toFixed(4);
 
 const header = [
-  padR('Estimator', 24),
+  padR('Estimator', 30),
   padR('Variant', 16),
   padL('n', 5),
   padL('MdAPE', 9),
@@ -424,12 +496,29 @@ const header = [
   padL('Spearman', 9),
 ].join('  ');
 
-process.stdout.write(`Token Radar Calibration Backtest (${FOLDS}-fold CV, n=${comparables.length}, as_of=${snapshot.as_of})\n`);
+process.stdout.write(`Token Radar Calibration Backtest (${MODEL_VERSION}, ${FOLDS}-fold CV, n=${comparables.length}, as_of=${snapshot.as_of})\n`);
 process.stdout.write(`${'-'.repeat(header.length)}\n`);
 process.stdout.write(`${header}\n`);
 process.stdout.write(`${'-'.repeat(header.length)}\n`);
 
-for (const est of ESTIMATORS) {
+const primary = estimatorResults.loglog_huber_ridge;
+{
+  const m = primary.metrics;
+  const line = [
+    padR(primary.label, 30),
+    padR('log-log (no adj)', 16),
+    padL(m.n, 5),
+    padL(fmtPct(m.mdape_pct), 9),
+    padL(fmtPct(m.mean_ape_pct), 10),
+    padL(fmtBias(m.median_signed_error_pct), 10),
+    padL(fmtPct(m.within_25_pct), 8),
+    padL(fmtPct(m.within_50_pct), 8),
+    padL(fmtRho(m.spearman), 9),
+  ].join('  ');
+  process.stdout.write(`${line}\n`);
+}
+
+for (const est of LEGACY_ESTIMATORS) {
   const res = estimatorResults[est.id];
   for (const [variantKey, variantLabel] of [
     ['with_adjustments', 'with growth+mat'],
@@ -437,7 +526,7 @@ for (const est of ESTIMATORS) {
   ]) {
     const m = res[variantKey];
     const line = [
-      padR(est.label, 24),
+      padR(est.label, 30),
       padR(variantLabel, 16),
       padL(m.n, 5),
       padL(fmtPct(m.mdape_pct), 9),
@@ -452,13 +541,14 @@ for (const est of ESTIMATORS) {
 }
 
 process.stdout.write(`${'-'.repeat(header.length)}\n`);
-process.stdout.write('\nPer-fold MdAPE & Spearman (Median estimator):\n');
-const medFolds = estimatorResults.median.per_fold;
-for (const pf of medFolds) {
+process.stdout.write('\nPer-fold MdAPE & Spearman (Log-log Huber-Ridge vs calibrated-4 Median baseline):\n');
+for (let f = 0; f < FOLDS; f++) {
+  const pf = primary.per_fold[f];
+  const bf = estimatorResults.median.per_fold[f].with_adjustments;
   process.stdout.write(
-    `  fold ${pf.fold} (test n=${pf.test_n}, global=${pf.global_multiple}x): ` +
-      `with growth+mat=${fmtPct(pf.with_adjustments.mdape_pct)} (bias ${fmtBias(pf.with_adjustments.median_signed_error_pct)}, rho=${fmtRho(pf.with_adjustments.spearman)}), ` +
-      `raw TVL*mult=${fmtPct(pf.without_adjustments.mdape_pct)} (bias ${fmtBias(pf.without_adjustments.median_signed_error_pct)}, rho=${fmtRho(pf.without_adjustments.spearman)})\n`,
+    `  fold ${pf.fold} (test n=${pf.test_n}, beta=${pf.beta.toFixed(4)}): ` +
+      `huber-ridge=${fmtPct(pf.metrics.mdape_pct)} (bias ${fmtBias(pf.metrics.median_signed_error_pct)}, rho=${fmtRho(pf.metrics.spearman)}, <=50% ${fmtPct(pf.metrics.within_50_pct)}) | ` +
+      `median-ref=${fmtPct(bf.mdape_pct)} (rho=${fmtRho(bf.spearman)})\n`,
   );
 }
 process.stdout.write(`\nWrote ${outputFile}\n`);

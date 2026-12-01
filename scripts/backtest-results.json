@@ -1,20 +1,189 @@
 {
   "as_of": "2026-11-14",
-  "model_version": "calibrated-4",
+  "model_version": "calibrated-5",
+  "primary_estimator": "loglog_huber_ridge",
   "source": "DefiLlama https://api.llama.fi/protocols, fetched 2026-11-14T01:18:33.201Z",
   "units": "error metrics (mdape_pct, mean_ape_pct, median_signed_error_pct) and within-band shares (within_25_pct, within_50_pct) are percentages on a 0-100 scale; spearman is rank correlation rho in [-1, 1]",
   "methodology": {
+    "primary_model": "log(mcap) = alpha0 + beta * (log(tvl) - mean_log_tvl) + gamma_g(category); Huber IRLS (delta=1.345 x MAD scale, max 40 iters, tol 1e-8) with Ridge L2 penalty (0 on alpha0, 1e-8 on beta, lambda=10 on category/sibling intercepts); no growth/maturity adjustments",
     "comparables_filter": "mcap_usd > 0 && tvl_usd > 0 && category !== \"CEX\"",
     "comparable_count": 119,
     "folds": 5,
     "split_rule": "sorted by slug code-unit order; fold = index % 5",
     "min_category_comparables": 5,
-    "trimmed_mean_rule": "symmetric tail trim removing floor(n * trim_fraction_per_tail) values from each tail",
+    "ridge_lambda": 10,
+    "huber_delta": 1.345,
+    "trimmed_mean_rule": "symmetric tail trim removing floor(n * trim_fraction_per_tail) values from each tail (reference ratio baselines only)",
     "spearman_rule": "Pearson correlation on 1-based midranks (exact tie handling) across all held-out predicted vs actual market caps"
   },
   "estimators": {
+    "loglog_huber_ridge": {
+      "label": "Log-log Huber-Ridge (current)",
+      "is_primary": true,
+      "ridge_lambda": 10,
+      "huber_delta": 1.345,
+      "full_sample": {
+        "alpha0": 16.1515,
+        "beta": 0.5184,
+        "mean_log_tvl": 17.5221,
+        "reference_tvl_usd": 40713999,
+        "reference_mcap_usd": 10340046,
+        "reference_multiple": 0.254,
+        "category_count": 8,
+        "sibling_count": 6
+      },
+      "metrics": {
+        "n": 119,
+        "mdape_pct": 83.2007,
+        "mean_ape_pct": 1159.5481,
+        "median_signed_error_pct": 2.5013,
+        "within_25_pct": 12.605,
+        "within_50_pct": 30.2521,
+        "spearman": 0.4091
+      },
+      "by_tier": {
+        "category": {
+          "n": 67,
+          "metrics": {
+            "n": 67,
+            "mdape_pct": 82.3115,
+            "mean_ape_pct": 1747.6485,
+            "median_signed_error_pct": -4.8469,
+            "within_25_pct": 13.4328,
+            "within_50_pct": 29.8507,
+            "spearman": 0.5118
+          }
+        },
+        "sibling": {
+          "n": 32,
+          "metrics": {
+            "n": 32,
+            "mdape_pct": 60.2451,
+            "mean_ape_pct": 454.8489,
+            "median_signed_error_pct": 5.8604,
+            "within_25_pct": 15.625,
+            "within_50_pct": 43.75,
+            "spearman": 0.2676
+          }
+        },
+        "global": {
+          "n": 20,
+          "metrics": {
+            "n": 20,
+            "mdape_pct": 98.5899,
+            "mean_ape_pct": 316.9303,
+            "median_signed_error_pct": 34.1835,
+            "within_25_pct": 5,
+            "within_50_pct": 10,
+            "spearman": 0.2812
+          }
+        }
+      },
+      "per_fold": [
+        {
+          "fold": 0,
+          "train_n": 95,
+          "test_n": 24,
+          "alpha0": 16.2224,
+          "beta": 0.4982,
+          "mean_log_tvl": 17.7079,
+          "reference_multiple": 0.2264,
+          "category_count": 8,
+          "sibling_count": 6,
+          "metrics": {
+            "n": 24,
+            "mdape_pct": 85.7332,
+            "mean_ape_pct": 641.268,
+            "median_signed_error_pct": 5.294,
+            "within_25_pct": 8.3333,
+            "within_50_pct": 20.8333,
+            "spearman": 0.4557
+          }
+        },
+        {
+          "fold": 1,
+          "train_n": 95,
+          "test_n": 24,
+          "alpha0": 16.0354,
+          "beta": 0.5149,
+          "mean_log_tvl": 17.5911,
+          "reference_multiple": 0.211,
+          "category_count": 8,
+          "sibling_count": 6,
+          "metrics": {
+            "n": 24,
+            "mdape_pct": 81.4918,
+            "mean_ape_pct": 227.2385,
+            "median_signed_error_pct": -39.9564,
+            "within_25_pct": 16.6667,
+            "within_50_pct": 33.3333,
+            "spearman": 0.5043
+          }
+        },
+        {
+          "fold": 2,
+          "train_n": 95,
+          "test_n": 24,
+          "alpha0": 16.2294,
+          "beta": 0.4685,
+          "mean_log_tvl": 17.5601,
+          "reference_multiple": 0.2643,
+          "category_count": 7,
+          "sibling_count": 5,
+          "metrics": {
+            "n": 24,
+            "mdape_pct": 90.4717,
+            "mean_ape_pct": 4276.5499,
+            "median_signed_error_pct": 31.226,
+            "within_25_pct": 12.5,
+            "within_50_pct": 29.1667,
+            "spearman": 0.2887
+          }
+        },
+        {
+          "fold": 3,
+          "train_n": 95,
+          "test_n": 24,
+          "alpha0": 16.1911,
+          "beta": 0.5615,
+          "mean_log_tvl": 17.4095,
+          "reference_multiple": 0.2957,
+          "category_count": 7,
+          "sibling_count": 6,
+          "metrics": {
+            "n": 24,
+            "mdape_pct": 112.4304,
+            "mean_ape_pct": 230.1556,
+            "median_signed_error_pct": 101.3668,
+            "within_25_pct": 4.1667,
+            "within_50_pct": 33.3333,
+            "spearman": 0.4643
+          }
+        },
+        {
+          "fold": 4,
+          "train_n": 96,
+          "test_n": 23,
+          "alpha0": 16.0159,
+          "beta": 0.5398,
+          "mean_log_tvl": 17.3438,
+          "reference_multiple": 0.265,
+          "category_count": 7,
+          "sibling_count": 6,
+          "metrics": {
+            "n": 23,
+            "mdape_pct": 77.448,
+            "mean_ape_pct": 390.484,
+            "median_signed_error_pct": -25.9622,
+            "within_25_pct": 21.7391,
+            "within_50_pct": 34.7826,
+            "spearman": 0.1789
+          }
+        }
+      ]
+    },
     "median": {
-      "label": "Median (current)",
+      "label": "Median (calibrated-4 ref)",
       "trim_fraction_per_tail": 0.5,
       "full_sample_global_multiple": 0.246,
       "with_adjustments": {

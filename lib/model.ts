@@ -1,25 +1,30 @@
-// Token Radar implied-value model and farm-plan generator (Node 22, standard library only).
+// Token Radar implied-value model and farm-plan generator (Node 22+, standard library only).
 //
 // Everything is derived from the sealed DefiLlama snapshot in memory — no protocol name is ever
 // hardcoded or special-cased:
 //
-//   1. Hierarchical calibration: compute the median mcap_usd / tvl_usd ratio across all live-token
-//      non-CEX protocols with positive market cap and TVL.
-//      - Tier 1 (category): categories with at least 5 live-token comparables use their own median.
-//      - Tier 2 (sibling):  sparse categories (<5 live comparables) pool with semantically sibling
-//                           categories matched by keyword stem and use that pooled median if n>=5.
-//      - Tier 3 (global):   remaining sparse categories fall back to the global live median.
-//      - Estimator choice (5-fold CV backtest, n=119): median is kept over trimmed means.
-//        10% trimmed mean failed severely (MdAPE 233.77%, bias +233.77%, global 0.5715x vs 0.246x);
-//        25% trimmed mean (IQM) introduced +40.92% upward bias, worse hit rates (6.72%/14.29% vs
-//        10.92%/19.33%), and lost 3 of 5 folds to median (5 of 5 without adjustments).
+//   1. Log-log Huber-Ridge calibration (`calibrated-5`): fit a power-law regression in log space
+//      across all live-token non-CEX protocols with positive market cap and TVL:
+//        log(mcap_i) = alpha0 + beta * (log(tvl_i) - mean_log_tvl) + gamma_g(i)
+//      - Group hierarchy g(i) (MIN_CATEGORY_COMPARABLES = 5):
+//        * Tier 1 (category): direct category intercept when category live count n >= 5.
+//        * Tier 2 (sibling):  pooled semantic sibling-family intercept (by keyword stem) when family
+//                             total live count n >= 5 and at least one non-Tier-1 comparable exists.
+//        * Tier 3 (global):   global reference intercept (gamma = 0) otherwise.
+//      - Estimation: Huber IRLS (delta = 1.345 x MAD scale, max 40 iterations, tol 1e-8) with L2
+//        Ridge penalty (0 on alpha0, 1e-8 on beta, lambda = 10 on all category/sibling intercepts),
+//        solved deterministically via Gaussian elimination with partial pivoting (zero randomness).
+//      - Estimator choice (5-fold CV backtest, n=119): replaced the calibrated-4 hierarchical median
+//        ratio + growth/maturity heuristic after 62-variant CV evaluation showed sublinear TVL scaling
+//        (beta ~= 0.52) with Huber-Ridge intercepts strictly improves every metric: MdAPE 83.20% vs
+//        92.21% (-9.01 pp), Spearman rho 0.4091 vs 0.3938 (+0.0153), median bias +2.50% vs -8.03%,
+//        within +-25% 12.61% vs 10.92%, within +-50% 30.25% vs 19.33%, with 5/5 folds free of
+//        double regression and 3/5 folds better on both MdAPE and Spearman. Growth and maturity
+//        adjustments were empirically noisy and are disabled (growth_weight = 0, maturity = 1.0).
 //
 //   2. Implied value:
-//        growth_pct          = clamp(change_7d ?? 0, -60, 120)
-//        growth_multiplier   = 1 + (growth_pct / 100) * 0.5
-//        age_days            = max(0, floor((as_of - listed_at) / 86_400_000))   (null -> 365)
-//        maturity_multiplier = 0.6 + min(age_days, 1095) / 1095 * 0.4
-//        implied_value_usd   = max(1, round(tvl_usd * base_multiple(category) * growth_multiplier * maturity_multiplier))
+//        log_implied       = alpha0 + beta * (ln(tvl_usd) - mean_log_tvl) + gamma_g(category)
+//        implied_value_usd = clamp(round(exp(log_implied)), 1, 1e14)
 //
 //   3. Universe: cover all watchlist slugs plus every rankable pre-token protocol below the
 //      watchlist floor (mcap_usd, gecko_id and symbol all null; excluding CEX and versioned names).
@@ -48,38 +53,59 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** Provenance tier for a protocol's calibrated base mcap/TVL multiple. */
+/** Provenance tier for a protocol's calibrated group intercept. */
 export type MultipleSource = 'category' | 'sibling' | 'global';
 
-/** Empirical calibration derived from live-token protocols in the snapshot. */
+/** Estimator identifier for calibration and cross-validation. */
+export type CalibrationEstimator = 'log-log huber-ridge';
+
+/** Empirical log-log Huber-Ridge calibration derived from live-token protocols in the snapshot. */
 export interface Calibration {
-  global_multiple: number;
+  estimator: CalibrationEstimator;
+  alpha0: number;
+  beta: number;
+  mean_log_tvl: number;
+  reference_tvl_usd: number;
+  reference_mcap_usd: number;
+  reference_multiple: number;
+  ridge_lambda: number;
+  huber_delta: number;
   global_count: number;
   min_category_comparables: number;
-  category_multiples: Record<string, number>;
+  category_gammas: Record<string, number>;
+  category_multipliers: Record<string, number>;
   category_counts: Record<string, number>;
-  sibling_multiples: Record<string, number>;
+  sibling_gammas: Record<string, number>;
+  sibling_multipliers: Record<string, number>;
   sibling_counts: Record<string, number>;
+  sibling_tier_counts: Record<string, number>;
   category_to_sibling: Record<string, string>;
 }
 
 /** Full model configuration exposed to board.json and data.js. */
 export interface ModelConfig {
-  base_multiple: number;
-  category_multiples: Record<string, number>;
+  estimator: CalibrationEstimator;
+  alpha0: number;
+  beta: number;
+  mean_log_tvl: number;
+  reference_tvl_usd: number;
+  reference_mcap_usd: number;
+  reference_multiple: number;
+  ridge_lambda: number;
+  huber_delta: number;
+  category_gammas: Record<string, number>;
+  category_multipliers: Record<string, number>;
   category_counts: Record<string, number>;
-  sibling_multiples: Record<string, number>;
+  sibling_gammas: Record<string, number>;
+  sibling_multipliers: Record<string, number>;
   sibling_counts: Record<string, number>;
+  sibling_tier_counts: Record<string, number>;
   category_to_sibling: Record<string, string>;
   live_comparable_count: number;
   min_category_comparables: number;
   growth_weight: number;
-  growth_floor: number;
-  growth_cap: number;
   maturity_floor: number;
   maturity_range: number;
-  maturity_days: number;
-  unknown_age_days: number;
 }
 
 /** Structured farm step before serialization to a single string. */
@@ -92,11 +118,13 @@ export interface FarmStep {
 /** Score breakdown for a single pre-token protocol. */
 export interface ProtocolValuation {
   implied_value_usd: number;
-  base_multiple: number;
+  log_implied_value: number;
+  group_gamma: number;
+  group_multiplier: number;
+  effective_multiple: number;
   multiple_source: MultipleSource;
   multiple_group: string | null;
   comparable_count: number;
-  growth_pct: number;
   growth_multiplier: number;
   maturity_multiplier: number;
   age_days: number | null;
@@ -104,7 +132,7 @@ export interface ProtocolValuation {
 
 /** Empirical 5-fold cross-validation backtest summary over live non-CEX comparables. */
 export interface BacktestSummary {
-  estimator: 'median';
+  estimator: CalibrationEstimator;
   n: number;
   folds: number;
   mdape_pct: number;
@@ -135,11 +163,12 @@ export interface BoardRow {
   implied_value_usd: number;
   derivation: string;
   model: {
-    base_multiple: number;
+    group_gamma: number;
+    group_multiplier: number;
+    effective_multiple: number;
     multiple_source: MultipleSource;
     multiple_group: string | null;
     comparable_count: number;
-    growth_pct: number;
     growth_multiplier: number;
     maturity_multiplier: number;
     age_days: number | null;
@@ -162,7 +191,9 @@ export interface RadarRow {
   age_days: number | null;
   implied_value_usd: number;
   derivation: string;
-  base_multiple: number;
+  group_gamma: number;
+  group_multiplier: number;
+  effective_multiple: number;
   multiple_source: MultipleSource;
   multiple_group: string | null;
   comparable_count: number;
@@ -209,8 +240,14 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'calibrated-4';
+export const MODEL_VERSION = 'calibrated-5';
+export const CALIBRATION_ESTIMATOR: CalibrationEstimator = 'log-log huber-ridge';
 export const MIN_CATEGORY_COMPARABLES = 5;
+export const RIDGE_LAMBDA = 10;
+export const HUBER_DELTA = 1.345;
+export const HUBER_MAX_ITER = 40;
+export const HUBER_TOL = 1e-8;
+export const SLOPE_PENALTY = 1e-8;
 export const LIVE_ROWS = 24;
 export const BACKTEST_FOLDS = 5;
 
@@ -235,13 +272,9 @@ export function matchSiblingFamily(category: string | null): string | null {
 }
 
 const FALLBACK_BASE_MULTIPLE = 0.25;
-const GROWTH_WEIGHT = 0.5;
-const GROWTH_FLOOR = -60;
-const GROWTH_CAP = 120;
-const MATURITY_FLOOR = 0.6;
-const MATURITY_RANGE = 0.4;
-const MATURITY_DAYS = 1095;
-const UNKNOWN_AGE_DAYS = 365;
+const GROWTH_WEIGHT = 0;
+const MATURITY_FLOOR = 1;
+const MATURITY_RANGE = 0;
 const MAX_IMPLIED_VALUE_USD = 100_000_000_000_000;
 const DAY_MS = 86_400_000;
 
@@ -258,12 +291,126 @@ function round4(n: number): number {
   return Math.round(n * 1e4) / 1e4;
 }
 
+/** Arithmetic mean of a non-empty list of finite numbers. */
+function mean(values: readonly number[]): number {
+  if (values.length === 0) return 0;
+  let sum = 0;
+  for (const v of values) sum += v;
+  return sum / values.length;
+}
+
 /** Compute the statistical median of a non-empty list of finite numbers. */
 export function median(values: readonly number[]): number {
   if (values.length === 0) return 0;
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** Solve linear system A x = b deterministically via Gaussian elimination with partial pivoting. */
+function solveLinearSystem(A: readonly (readonly number[])[], b: readonly number[]): number[] | null {
+  const n = b.length;
+  const M: number[][] = A.map((row, i) => [...row, b[i]!]);
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxAbs = Math.abs(M[col]![col]!);
+    for (let r = col + 1; r < n; r++) {
+      const v = Math.abs(M[r]![col]!);
+      if (v > maxAbs) {
+        maxAbs = v;
+        pivotRow = r;
+      }
+    }
+    if (maxAbs < 1e-12) return null;
+    if (pivotRow !== col) {
+      const tmp = M[col]!;
+      M[col] = M[pivotRow]!;
+      M[pivotRow] = tmp;
+    }
+    const pivot = M[col]![col]!;
+    for (let j = col; j <= n; j++) M[col]![j] = M[col]![j]! / pivot;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r]![col]!;
+      if (factor === 0) continue;
+      for (let j = col; j <= n; j++) {
+        M[r]![j] = M[r]![j]! - factor * M[col]![j]!;
+      }
+    }
+  }
+  return M.map((row) => row[n]!);
+}
+
+/** Weighted Ridge regression: minimize sum_i w_i (y_i - X_i beta)^2 + sum_j pen_j beta_j^2. */
+function fitWeightedRidge(
+  X: readonly (readonly number[])[],
+  y: readonly number[],
+  weights: readonly number[],
+  penalties: readonly number[],
+): number[] | null {
+  const n = X.length;
+  const p = X[0]!.length;
+  const XtWX: number[][] = Array.from({ length: p }, () => new Array<number>(p).fill(0));
+  const XtWy: number[] = new Array<number>(p).fill(0);
+  for (let i = 0; i < n; i++) {
+    const w = weights[i]!;
+    const xi = X[i]!;
+    const yi = y[i]!;
+    for (let j = 0; j < p; j++) {
+      const wxij = w * xi[j]!;
+      XtWy[j] = XtWy[j]! + wxij * yi;
+      for (let k = j; k < p; k++) {
+        XtWX[j]![k] = XtWX[j]![k]! + wxij * xi[k]!;
+      }
+    }
+  }
+  for (let j = 0; j < p; j++) {
+    for (let k = 0; k < j; k++) XtWX[j]![k] = XtWX[k]![j]!;
+    XtWX[j]![j] = XtWX[j]![j]! + penalties[j]!;
+  }
+  return solveLinearSystem(XtWX, XtWy);
+}
+
+/** Huber IRLS regression with per-parameter L2 Ridge penalties (MAD scale, deterministic). */
+function fitHuberIRLS(
+  X: readonly (readonly number[])[],
+  y: readonly number[],
+  penalties: readonly number[],
+  delta: number = HUBER_DELTA,
+  maxIter: number = HUBER_MAX_ITER,
+): number[] | null {
+  const n = X.length;
+  let weights = new Array<number>(n).fill(1);
+  let beta = fitWeightedRidge(X, y, weights, penalties);
+  if (beta === null) return null;
+
+  for (let iter = 0; iter < maxIter; iter++) {
+    const res = new Array<number>(n);
+    for (let i = 0; i < n; i++) {
+      let pred = 0;
+      const xi = X[i]!;
+      for (let j = 0; j < beta.length; j++) pred += xi[j]! * beta[j]!;
+      res[i] = y[i]! - pred;
+    }
+    const medRes = median(res);
+    const absDev = res.map((r) => Math.abs(r - medRes));
+    const scale = Math.max(1e-6, median(absDev) * 1.4826);
+    const cutoff = delta * scale;
+    const newWeights = res.map((r) => {
+      const a = Math.abs(r);
+      return a <= cutoff ? 1 : cutoff / a;
+    });
+    const nextBeta = fitWeightedRidge(X, y, newWeights, penalties);
+    if (nextBeta === null) break;
+    let maxDiff = 0;
+    for (let j = 0; j < beta.length; j++) {
+      maxDiff = Math.max(maxDiff, Math.abs(nextBeta[j]! - beta[j]!));
+    }
+    beta = nextBeta;
+    weights = newWeights;
+    if (maxDiff < HUBER_TOL) break;
+  }
+  return beta;
 }
 
 /** True when a protocol records no token metadata in the snapshot. */
@@ -286,13 +433,14 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
 }
 
 /**
- * Calibrate global, per-category, and sibling-category mcap/TVL multiples from the snapshot's
- * live-token protocols. Only non-CEX protocols with positive market cap and TVL serve as comparables.
+ * Calibrate the log-log Huber-Ridge power-law model from the snapshot's live-token protocols:
+ *   log(mcap_i) = alpha0 + beta * (log(tvl_i) - mean_log_tvl) + gamma_g(i)
+ * Only non-CEX protocols with positive market cap and TVL serve as comparables.
  */
 export function calibrateMultiples(snapshot: Snapshot, minComparables: number = MIN_CATEGORY_COMPARABLES): Calibration {
-  const allRatios: number[] = [];
-  const byCategory = new Map<string, number[]>();
-  const bySibling = new Map<string, number[]>();
+  const comparables: SnapshotProtocol[] = [];
+  const catCounts = new Map<string, number>();
+  const sibCounts = new Map<string, number>();
   const allCategories = new Set<string>();
 
   for (const p of snapshot.protocols) {
@@ -303,69 +451,159 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
     if (p.mcap_usd === null || !Number.isFinite(p.mcap_usd) || p.mcap_usd <= 0) continue;
     if (!Number.isFinite(p.tvl_usd) || p.tvl_usd <= 0) continue;
 
-    const ratio = p.mcap_usd / p.tvl_usd;
-    allRatios.push(ratio);
-
+    comparables.push(p);
     if (p.category !== null && p.category.length > 0) {
-      let bucket = byCategory.get(p.category);
-      if (bucket === undefined) {
-        bucket = [];
-        byCategory.set(p.category, bucket);
-      }
-      bucket.push(ratio);
-
+      catCounts.set(p.category, (catCounts.get(p.category) ?? 0) + 1);
       const fam = matchSiblingFamily(p.category);
       if (fam !== null) {
-        let sibBucket = bySibling.get(fam);
-        if (sibBucket === undefined) {
-          sibBucket = [];
-          bySibling.set(fam, sibBucket);
-        }
-        sibBucket.push(ratio);
+        sibCounts.set(fam, (sibCounts.get(fam) ?? 0) + 1);
       }
     }
   }
 
-  const globalMultiple = allRatios.length > 0 ? round4(median(allRatios)) : FALLBACK_BASE_MULTIPLE;
-  const categoryMultiples: Record<string, number> = {};
-  const categoryCounts: Record<string, number> = {};
+  if (comparables.length === 0) {
+    return {
+      estimator: CALIBRATION_ESTIMATOR,
+      alpha0: Math.log(FALLBACK_BASE_MULTIPLE),
+      beta: 1,
+      mean_log_tvl: 0,
+      reference_tvl_usd: 1,
+      reference_mcap_usd: 1,
+      reference_multiple: FALLBACK_BASE_MULTIPLE,
+      ridge_lambda: RIDGE_LAMBDA,
+      huber_delta: HUBER_DELTA,
+      global_count: 0,
+      min_category_comparables: minComparables,
+      category_gammas: {},
+      category_multipliers: {},
+      category_counts: {},
+      sibling_gammas: {},
+      sibling_multipliers: {},
+      sibling_counts: {},
+      sibling_tier_counts: {},
+      category_to_sibling: {},
+    };
+  }
 
-  for (const category of [...byCategory.keys()].sort(compareCodeUnits)) {
-    const ratios = byCategory.get(category)!;
-    if (ratios.length >= minComparables) {
-      categoryMultiples[category] = round4(median(ratios));
-      categoryCounts[category] = ratios.length;
+  const activeGroups: { kind: 'category' | 'sibling'; name: string }[] = [];
+  const catToGroup = new Map<string, number>();
+  const sibToGroup = new Map<string, number>();
+  const siblingTierCountsMap = new Map<string, number>();
+
+  for (const cat of [...catCounts.keys()].sort(compareCodeUnits)) {
+    if ((catCounts.get(cat) ?? 0) >= minComparables) {
+      const gIdx = activeGroups.length;
+      activeGroups.push({ kind: 'category', name: cat });
+      catToGroup.set(cat, gIdx);
     }
   }
 
-  const siblingMultiples: Record<string, number> = {};
-  const siblingCounts: Record<string, number> = {};
+  for (const fam of [...sibCounts.keys()].sort(compareCodeUnits)) {
+    if ((sibCounts.get(fam) ?? 0) >= minComparables) {
+      let tierCount = 0;
+      for (const p of comparables) {
+        if (p.category !== null && !catToGroup.has(p.category) && matchSiblingFamily(p.category) === fam) {
+          tierCount++;
+        }
+      }
+      if (tierCount > 0) {
+        const gIdx = activeGroups.length;
+        activeGroups.push({ kind: 'sibling', name: fam });
+        sibToGroup.set(fam, gIdx);
+        siblingTierCountsMap.set(fam, tierCount);
+      }
+    }
+  }
 
-  for (const fam of [...bySibling.keys()].sort(compareCodeUnits)) {
-    const ratios = bySibling.get(fam)!;
-    if (ratios.length >= minComparables) {
-      siblingMultiples[fam] = round4(median(ratios));
-      siblingCounts[fam] = ratios.length;
+  const groupOf = (p: SnapshotProtocol): number => {
+    if (p.category !== null && catToGroup.has(p.category)) return catToGroup.get(p.category)!;
+    if (p.category !== null) {
+      const fam = matchSiblingFamily(p.category);
+      if (fam !== null && sibToGroup.has(fam)) return sibToGroup.get(fam)!;
+    }
+    return -1;
+  };
+
+  const logTvls = comparables.map((p) => Math.log(p.tvl_usd));
+  const meanLogTvl = mean(logTvls);
+  const y = comparables.map((p) => Math.log(p.mcap_usd!));
+  const numGroups = activeGroups.length;
+
+  const X: number[][] = comparables.map((p, i) => {
+    const row = new Array<number>(2 + numGroups).fill(0);
+    row[0] = 1;
+    row[1] = logTvls[i]! - meanLogTvl;
+    const gIdx = groupOf(p);
+    if (gIdx >= 0) row[2 + gIdx] = 1;
+    return row;
+  });
+
+  const penalties = new Array<number>(2 + numGroups);
+  penalties[0] = 0; // never penalize global intercept alpha0
+  penalties[1] = SLOPE_PENALTY; // tiny numerical stability penalty on log-TVL slope beta
+  for (let g = 0; g < numGroups; g++) {
+    penalties[2 + g] = RIDGE_LAMBDA;
+  }
+
+  const fitted = fitHuberIRLS(X, y, penalties, HUBER_DELTA, HUBER_MAX_ITER);
+  const alpha0 = fitted !== null ? fitted[0]! : mean(y);
+  const beta = fitted !== null ? fitted[1]! : 0;
+
+  const categoryGammas: Record<string, number> = {};
+  const categoryMultipliers: Record<string, number> = {};
+  const categoryCounts: Record<string, number> = {};
+  const siblingGammas: Record<string, number> = {};
+  const siblingMultipliers: Record<string, number> = {};
+  const siblingCounts: Record<string, number> = {};
+  const siblingTierCounts: Record<string, number> = {};
+
+  for (let g = 0; g < numGroups; g++) {
+    const grp = activeGroups[g]!;
+    const gamma = fitted !== null ? fitted[2 + g]! : 0;
+    if (grp.kind === 'category') {
+      categoryGammas[grp.name] = gamma;
+      categoryMultipliers[grp.name] = round4(Math.exp(gamma));
+      categoryCounts[grp.name] = catCounts.get(grp.name) ?? 0;
+    } else {
+      siblingGammas[grp.name] = gamma;
+      siblingMultipliers[grp.name] = round4(Math.exp(gamma));
+      siblingCounts[grp.name] = sibCounts.get(grp.name) ?? 0;
+      siblingTierCounts[grp.name] = siblingTierCountsMap.get(grp.name) ?? 0;
     }
   }
 
   const categoryToSibling: Record<string, string> = {};
   for (const category of [...allCategories].sort(compareCodeUnits)) {
-    if (Object.prototype.hasOwnProperty.call(categoryMultiples, category)) continue;
+    if (Object.prototype.hasOwnProperty.call(categoryGammas, category)) continue;
     const fam = matchSiblingFamily(category);
-    if (fam !== null && Object.prototype.hasOwnProperty.call(siblingMultiples, fam)) {
+    if (fam !== null && Object.prototype.hasOwnProperty.call(siblingGammas, fam)) {
       categoryToSibling[category] = fam;
     }
   }
 
+  const refTvl = Math.max(1, Math.round(Math.exp(meanLogTvl)));
+  const refMcap = Math.max(1, Math.round(Math.exp(alpha0)));
+  const refMult = round4(Math.exp(alpha0 - meanLogTvl));
+
   return {
-    global_multiple: globalMultiple,
-    global_count: allRatios.length,
+    estimator: CALIBRATION_ESTIMATOR,
+    alpha0,
+    beta,
+    mean_log_tvl: meanLogTvl,
+    reference_tvl_usd: refTvl,
+    reference_mcap_usd: refMcap,
+    reference_multiple: refMult,
+    ridge_lambda: RIDGE_LAMBDA,
+    huber_delta: HUBER_DELTA,
+    global_count: comparables.length,
     min_category_comparables: minComparables,
-    category_multiples: categoryMultiples,
+    category_gammas: categoryGammas,
+    category_multipliers: categoryMultipliers,
     category_counts: categoryCounts,
-    sibling_multiples: siblingMultiples,
+    sibling_gammas: siblingGammas,
+    sibling_multipliers: siblingMultipliers,
     sibling_counts: siblingCounts,
+    sibling_tier_counts: siblingTierCounts,
     category_to_sibling: categoryToSibling,
   };
 }
@@ -373,35 +611,44 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
 /** Construct the full ModelConfig object from an empirical Calibration. */
 export function buildModelConfig(calibration: Calibration): ModelConfig {
   return {
-    base_multiple: calibration.global_multiple,
-    category_multiples: calibration.category_multiples,
+    estimator: calibration.estimator,
+    alpha0: calibration.alpha0,
+    beta: calibration.beta,
+    mean_log_tvl: calibration.mean_log_tvl,
+    reference_tvl_usd: calibration.reference_tvl_usd,
+    reference_mcap_usd: calibration.reference_mcap_usd,
+    reference_multiple: calibration.reference_multiple,
+    ridge_lambda: calibration.ridge_lambda,
+    huber_delta: calibration.huber_delta,
+    category_gammas: calibration.category_gammas,
+    category_multipliers: calibration.category_multipliers,
     category_counts: calibration.category_counts,
-    sibling_multiples: calibration.sibling_multiples,
+    sibling_gammas: calibration.sibling_gammas,
+    sibling_multipliers: calibration.sibling_multipliers,
     sibling_counts: calibration.sibling_counts,
+    sibling_tier_counts: calibration.sibling_tier_counts,
     category_to_sibling: calibration.category_to_sibling,
     live_comparable_count: calibration.global_count,
     min_category_comparables: calibration.min_category_comparables,
     growth_weight: GROWTH_WEIGHT,
-    growth_floor: GROWTH_FLOOR,
-    growth_cap: GROWTH_CAP,
     maturity_floor: MATURITY_FLOOR,
     maturity_range: MATURITY_RANGE,
-    maturity_days: MATURITY_DAYS,
-    unknown_age_days: UNKNOWN_AGE_DAYS,
   };
 }
 
 /**
- * Look up the calibrated base multiple for a protocol's category using a 3-tier hierarchy:
- * 1) direct category median (n>=5), 2) pooled sibling-category median (n>=5), 3) global median.
+ * Look up the calibrated group intercept (gamma and exp(gamma)) for a protocol's category:
+ * 1) direct category intercept (n>=5), 2) sibling-family intercept (n>=5), 3) global reference (gamma=0).
  */
-export function resolveBaseMultiple(
+export function resolveGroupIntercept(
   category: string | null,
   model: ModelConfig,
-): { multiple: number; source: MultipleSource; group: string | null; comparableCount: number } {
-  if (category !== null && Object.prototype.hasOwnProperty.call(model.category_multiples, category)) {
+): { gamma: number; multiplier: number; source: MultipleSource; group: string | null; comparableCount: number } {
+  if (category !== null && Object.prototype.hasOwnProperty.call(model.category_gammas, category)) {
+    const gamma = model.category_gammas[category]!;
     return {
-      multiple: model.category_multiples[category]!,
+      gamma,
+      multiplier: Math.exp(gamma),
       source: 'category',
       group: category,
       comparableCount: model.category_counts[category] ?? model.min_category_comparables,
@@ -411,9 +658,11 @@ export function resolveBaseMultiple(
     const fam = Object.prototype.hasOwnProperty.call(model.category_to_sibling, category)
       ? model.category_to_sibling[category]!
       : matchSiblingFamily(category);
-    if (fam !== null && Object.prototype.hasOwnProperty.call(model.sibling_multiples, fam)) {
+    if (fam !== null && Object.prototype.hasOwnProperty.call(model.sibling_gammas, fam)) {
+      const gamma = model.sibling_gammas[fam]!;
       return {
-        multiple: model.sibling_multiples[fam]!,
+        gamma,
+        multiplier: Math.exp(gamma),
         source: 'sibling',
         group: fam,
         comparableCount: model.sibling_counts[fam] ?? model.min_category_comparables,
@@ -421,57 +670,62 @@ export function resolveBaseMultiple(
     }
   }
   return {
-    multiple: model.base_multiple,
+    gamma: 0,
+    multiplier: 1,
     source: 'global',
     group: null,
     comparableCount: model.live_comparable_count,
   };
 }
 
-/** Compute the calibrated implied value and multiplier breakdown for one protocol. */
+/** Compute the calibrated log-log Huber-Ridge implied value and breakdown for one protocol. */
 export function scoreProtocol(protocol: SnapshotProtocol, asOf: string, model: ModelConfig): ProtocolValuation {
-  const { multiple, source, group, comparableCount } = resolveBaseMultiple(protocol.category, model);
+  const { gamma, multiplier, source, group, comparableCount } = resolveGroupIntercept(protocol.category, model);
   const age = ageDays(asOf, protocol.listed_at);
-  const rawGrowth = typeof protocol.change_7d === 'number' && Number.isFinite(protocol.change_7d) ? protocol.change_7d : 0;
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const effectiveAge = age ?? model.unknown_age_days;
-  const maturityMult =
-    model.maturity_floor + (Math.min(Math.max(effectiveAge, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
 
-  const rawImplied = Math.round(protocol.tvl_usd * multiple * growthMult * maturityMult);
-  const implied = Math.min(MAX_IMPLIED_VALUE_USD, Math.max(1, rawImplied));
+  let logPred = 0;
+  let implied = 1;
+  if (Number.isFinite(protocol.tvl_usd) && protocol.tvl_usd > 0) {
+    logPred = model.alpha0 + model.beta * (Math.log(protocol.tvl_usd) - model.mean_log_tvl) + gamma;
+    const raw = Math.exp(logPred);
+    implied = Number.isFinite(raw) ? Math.min(MAX_IMPLIED_VALUE_USD, Math.max(1, Math.round(raw))) : 1;
+  }
+
+  const effectiveMultiple =
+    Number.isFinite(protocol.tvl_usd) && protocol.tvl_usd > 0 ? round4(implied / protocol.tvl_usd) : 0;
 
   return {
     implied_value_usd: implied,
-    base_multiple: multiple,
+    log_implied_value: logPred,
+    group_gamma: gamma,
+    group_multiplier: multiplier,
+    effective_multiple: effectiveMultiple,
     multiple_source: source,
     multiple_group: group,
     comparable_count: comparableCount,
-    growth_pct: growthPct,
-    growth_multiplier: growthMult,
-    maturity_multiplier: maturityMult,
+    growth_multiplier: 1,
+    maturity_multiplier: 1,
     age_days: age,
   };
 }
 
 const USD_WHOLE = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 
-/** Format an explicit per-row valuation equation string matching the dashboard breakdown. */
-export function formatDerivation(tvlUsd: number, valuation: ProtocolValuation): string {
+/** Format an explicit per-row log-log valuation equation string matching the dashboard breakdown. */
+export function formatDerivation(tvlUsd: number, valuation: ProtocolValuation, model: ModelConfig): string {
+  const gammaSign = valuation.group_gamma < 0 ? '-' : '+';
+  const gammaAbs = Math.abs(valuation.group_gamma).toFixed(6);
+  const groupTag =
+    valuation.multiple_source === 'category'
+      ? `cat:${valuation.multiple_group}`
+      : valuation.multiple_source === 'sibling'
+        ? `sib:${valuation.multiple_group}`
+        : 'global';
   return (
-    `${USD_WHOLE.format(Math.round(tvlUsd))} × ${valuation.base_multiple.toFixed(4)} × ` +
-    `${round4(valuation.growth_multiplier).toFixed(4)} × ${round4(valuation.maturity_multiplier).toFixed(4)} = ` +
-    `${USD_WHOLE.format(valuation.implied_value_usd)}`
+    `exp(${model.alpha0.toFixed(6)} + ${model.beta.toFixed(6)} × ` +
+    `(ln(${USD_WHOLE.format(Math.round(tvlUsd))}) - ${model.mean_log_tvl.toFixed(6)}) ${gammaSign} ${gammaAbs}) = ` +
+    `${USD_WHOLE.format(valuation.implied_value_usd)} [${groupTag} ${valuation.group_multiplier.toFixed(4)}x]`
   );
-}
-
-/** Arithmetic mean of a non-empty list of finite numbers. */
-function mean(values: readonly number[]): number {
-  if (values.length === 0) return 0;
-  let sum = 0;
-  for (const v of values) sum += v;
-  return sum / values.length;
 }
 
 /** Assign 1-based average ranks (midranks) with exact tie handling. */
@@ -533,7 +787,7 @@ export function backtestCalibration(snapshot: Snapshot, foldsCount: number = BAC
   const n = comparables.length;
   if (n < foldsCount) {
     return {
-      estimator: 'median',
+      estimator: CALIBRATION_ESTIMATOR,
       n,
       folds: foldsCount,
       mdape_pct: 0,
@@ -591,7 +845,7 @@ export function backtestCalibration(snapshot: Snapshot, foldsCount: number = BAC
   }
 
   return {
-    estimator: 'median',
+    estimator: CALIBRATION_ESTIMATOR,
     n,
     folds: foldsCount,
     mdape_pct: round4(median(allAbsPct)),
@@ -1177,15 +1431,16 @@ export function buildBoard(snapshot: Snapshot, model?: ModelConfig): { board: Bo
     is_watchlist: watchlistSet.has(protocol.slug),
     age_days: valuation.age_days,
     implied_value_usd: valuation.implied_value_usd,
-    derivation: formatDerivation(protocol.tvl_usd, valuation),
+    derivation: formatDerivation(protocol.tvl_usd, valuation, effectiveModel),
     model: {
-      base_multiple: valuation.base_multiple,
+      group_gamma: valuation.group_gamma,
+      group_multiplier: round4(valuation.group_multiplier),
+      effective_multiple: valuation.effective_multiple,
       multiple_source: valuation.multiple_source,
       multiple_group: valuation.multiple_group,
       comparable_count: valuation.comparable_count,
-      growth_pct: valuation.growth_pct,
-      growth_multiplier: round4(valuation.growth_multiplier),
-      maturity_multiplier: round4(valuation.maturity_multiplier),
+      growth_multiplier: valuation.growth_multiplier,
+      maturity_multiplier: valuation.maturity_multiplier,
       age_days: valuation.age_days,
     },
     farm_steps: buildFarmSteps(protocol, valuation.age_days).map(formatFarmStep),
@@ -1234,7 +1489,9 @@ export function toRadarRow(row: BoardRow): RadarRow {
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
     derivation: row.derivation,
-    base_multiple: row.model.base_multiple,
+    group_gamma: row.model.group_gamma,
+    group_multiplier: row.model.group_multiplier,
+    effective_multiple: row.model.effective_multiple,
     multiple_source: row.model.multiple_source,
     multiple_group: row.model.multiple_group,
     comparable_count: row.model.comparable_count,
