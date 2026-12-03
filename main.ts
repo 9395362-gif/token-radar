@@ -1,9 +1,9 @@
-// Token Radar entrypoint — calibrated-5 (Node 22+, standard library only, zero network calls).
+// Token Radar entrypoint — calibrated-6 (Node 22+, standard library only, zero network calls).
 //
 // Reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), calibrates a
-// log-log Huber-Ridge power-law model (alpha0 + beta*(ln TVL - mean) + gamma_group; Huber IRLS
-// delta=1.345, Ridge lambda=10 on category -> sibling -> global intercepts, no growth/maturity
-// adjustments), computes per-row valuation derivations and 7-step farm plans differentiated
+// nested hierarchical log-log Huber-Ridge power-law model (alpha0 + beta*(ln TVL - mean) +
+// gamma_sib + delta_cat; Huber IRLS delta=1.345, Ridge lambda=10 on 8 sibling families and
+// nested category-deviation intercepts, no growth/maturity adjustments), computes per-row valuation derivations and 7-step farm plans differentiated
 // by category, 7d growth band, chain count, TVL band, and age (with per-plan totals), runs the
 // in-process 5-fold calibration backtest, and writes:
 //   - /output/board.json     (complete ranked board + calibration + backtest metadata)

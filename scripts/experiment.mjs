@@ -156,6 +156,17 @@ const MERGED_EXPANDED_FAMILIES = [
   { label: 'AI', pattern: /\bai\b/ },
 ];
 
+const SPLIT_EXPANDED_FAMILIES = [
+  { label: 'Curators & Allocators', pattern: /curat|allocat/ },
+  { label: 'Yield & Farming', pattern: /yield|farm|index/ },
+  { label: 'Lending & Collateral', pattern: /lending|collateral|\bcdp\b|stablecoin/ },
+  { label: 'Staking & Restaking', pattern: /stak|\bbtc\b/ },
+  { label: 'Bridge & Cross-Chain', pattern: /bridge/ },
+  { label: 'DEX & Liquidity', pattern: /\bdexs?\b|liquidity/ },
+  { label: 'Derivatives & Prediction', pattern: /derivative|option|basis|perpetual|prediction/ },
+  { label: 'RWA & Payments', pattern: /\brwa\b|payment|card/ },
+];
+
 function matchFromList(families) {
   return (category) => {
     if (category === null || category.length === 0) return null;
@@ -170,6 +181,7 @@ function matchFromList(families) {
 const matchNone = () => null;
 const matchExtraStandalone = matchFromList(EXTRA_STANDALONE_FAMILIES);
 const matchMergedExpanded = matchFromList(MERGED_EXPANDED_FAMILIES);
+const matchSplitExpanded = matchFromList(SPLIT_EXPANDED_FAMILIES);
 
 // ---------------------------------------------------------------- linear algebra (OLS / Ridge / Huber IRLS)
 
@@ -260,6 +272,48 @@ function fitHuberIRLS(X, y, penalties, delta = 1.345, maxIter = 40) {
     }
     beta = nextBeta;
     weights = newWeights;
+    if (maxDiff < 1e-8) break;
+  }
+  return beta;
+}
+
+/** Tukey biweight MM-estimator IRLS (initialized from Huber IRLS with fixed MAD scale). */
+function fitTukeyBiweightIRLS(X, y, penalties, c = 4.685, maxIter = 40) {
+  const n = X.length;
+  let beta = fitHuberIRLS(X, y, penalties, 1.345, maxIter);
+  if (beta === null) return null;
+
+  // Compute robust scale once from initial Huber residuals (standard MM-estimation)
+  const initRes = new Array(n);
+  for (let i = 0; i < n; i++) {
+    let pred = 0;
+    for (let j = 0; j < beta.length; j++) pred += X[i][j] * beta[j];
+    initRes[i] = y[i] - pred;
+  }
+  const medInit = median(initRes);
+  const scale = Math.max(1e-6, median(initRes.map((r) => Math.abs(r - medInit))) * 1.4826);
+  const cutoff = c * scale;
+
+  for (let iter = 0; iter < maxIter; iter++) {
+    const newWeights = new Array(n);
+    for (let i = 0; i < n; i++) {
+      let pred = 0;
+      for (let j = 0; j < beta.length; j++) pred += X[i][j] * beta[j];
+      const u = Math.abs(y[i] - pred) / cutoff;
+      if (u >= 1) {
+        newWeights[i] = 0;
+      } else {
+        const t = 1 - u * u;
+        newWeights[i] = t * t;
+      }
+    }
+    const nextBeta = fitWeightedRidge(X, y, newWeights, penalties);
+    if (nextBeta === null) break;
+    let maxDiff = 0;
+    for (let j = 0; j < beta.length; j++) {
+      maxDiff = Math.max(maxDiff, Math.abs(nextBeta[j] - beta[j]));
+    }
+    beta = nextBeta;
     if (maxDiff < 1e-8) break;
   }
   return beta;
@@ -769,6 +823,456 @@ function makeTvlBandVariant({ id, family, label, params = {}, numBands = 3, with
   };
 }
 
+/**
+ * Log-space weighted ensemble/blend of two existing variants:
+ *   log(pred) = weightA * log(predA) + (1 - weightA) * log(predB)
+ */
+function makeLogBlendVariant({ id, family, label, params = {}, variantA, variantB, weightA }) {
+  return {
+    id,
+    family,
+    label,
+    params,
+    fit(train, asOf) {
+      return {
+        fitA: variantA.fit(train, asOf),
+        fitB: variantB.fit(train, asOf),
+      };
+    },
+    predict(p, fitted, asOf) {
+      const predA = Math.max(1, variantA.predict(p, fitted.fitA, asOf));
+      const predB = Math.max(1, variantB.predict(p, fitted.fitB, asOf));
+      const logPred = weightA * Math.log(predA) + (1 - weightA) * Math.log(predB);
+      return clampPred(Math.exp(logPred));
+    },
+  };
+}
+
+/**
+ * Enhanced log-log robust regularized regression supporting:
+ *   - perTierSlopes: 'none' | 'free' | 'shrunk' (with slopeDeltaLambda)
+ *   - tier-specific Ridge lambdas: lambdaCat, lambdaSib
+ *   - nestedSiblings: if true, Tier-1 categories activate BOTH sib:<fam> and cat:<cat>
+ *   - loss: 'huber' | 'tukey'
+ *   - adaptivePenalty: 'none' | 'inv_sqrt_n' (scales group lambda by sqrt(5 / n_g))
+ *   - winsorResBounds: null | [lowQ, highQ] (two-pass: Huber fit -> winsorize residuals -> Ridge refit)
+ *   - slopePriorTarget / slopePriorLambda: L2 prior shrinking slope beta toward slopePriorTarget
+ */
+function makeEnhancedLogLogVariant({
+  id,
+  family,
+  label,
+  params = {},
+  minComparables = MIN_CATEGORY_COMPARABLES,
+  siblingMatcher = matchSiblingFamily,
+  nestedSiblings = false,
+  perTierSlopes = 'none', // 'none' | 'free' | 'shrunk'
+  slopeDeltaLambda = 10,
+  lambdaCat = 10,
+  lambdaSib = 10,
+  loss = 'huber', // 'huber' | 'tukey'
+  huberDelta = 1.345,
+  tukeyC = 4.685,
+  adaptivePenalty = 'none', // 'none' | 'inv_sqrt_n'
+  winsorResBounds = null,
+  slopePriorTarget = null,
+  slopePriorLambda = 0,
+}) {
+  return {
+    id,
+    family,
+    label,
+    params,
+    fit(train) {
+      const catCounts = new Map();
+      const sibCounts = new Map();
+      for (const p of train) {
+        if (p.category) {
+          catCounts.set(p.category, (catCounts.get(p.category) ?? 0) + 1);
+          const fam = siblingMatcher(p.category);
+          if (fam) sibCounts.set(fam, (sibCounts.get(fam) ?? 0) + 1);
+        }
+      }
+
+      const activeGroups = []; // { kind: 'category'|'sibling', name, count }
+      const catToGroup = new Map();
+      const sibToGroup = new Map();
+
+      for (const cat of [...catCounts.keys()].sort(compareCodeUnits)) {
+        const c = catCounts.get(cat);
+        if (c >= minComparables) {
+          const gIdx = activeGroups.length;
+          activeGroups.push({ kind: 'category', name: cat, count: c });
+          catToGroup.set(cat, gIdx);
+        }
+      }
+
+      for (const fam of [...sibCounts.keys()].sort(compareCodeUnits)) {
+        const c = sibCounts.get(fam);
+        if (c >= minComparables) {
+          if (nestedSiblings) {
+            const gIdx = activeGroups.length;
+            activeGroups.push({ kind: 'sibling', name: fam, count: c });
+            sibToGroup.set(fam, gIdx);
+          } else {
+            let tierCount = 0;
+            for (const p of train) {
+              if (p.category && !catToGroup.has(p.category) && siblingMatcher(p.category) === fam) {
+                tierCount++;
+              }
+            }
+            if (tierCount > 0) {
+              const gIdx = activeGroups.length;
+              activeGroups.push({ kind: 'sibling', name: fam, count: tierCount });
+              sibToGroup.set(fam, gIdx);
+            }
+          }
+        }
+      }
+
+      const tierOf = (p) => {
+        if (p.category && catToGroup.has(p.category)) return 0; // category
+        if (p.category) {
+          const fam = siblingMatcher(p.category);
+          if (fam && sibToGroup.has(fam)) return 1; // sibling
+        }
+        return 2; // global
+      };
+
+      const logTvls = train.map((p) => Math.log(p.tvl_usd));
+      const meanLogTvl = mean(logTvls);
+
+      const buildRow = (p) => {
+        const x = Math.log(p.tvl_usd) - meanLogTvl;
+        const tier = tierOf(p);
+        const row = [1];
+        if (perTierSlopes === 'none') {
+          row.push(x);
+        } else if (perTierSlopes === 'free') {
+          row.push(tier === 0 ? x : 0, tier === 1 ? x : 0, tier === 2 ? x : 0);
+        } else {
+          // 'shrunk': shared slope + penalized tier deviations
+          row.push(x, tier === 0 ? x : 0, tier === 1 ? x : 0, tier === 2 ? x : 0);
+        }
+        const gStart = row.length;
+        for (let g = 0; g < activeGroups.length; g++) row.push(0);
+
+        if (nestedSiblings) {
+          if (p.category) {
+            if (catToGroup.has(p.category)) row[gStart + catToGroup.get(p.category)] = 1;
+            const fam = siblingMatcher(p.category);
+            if (fam && sibToGroup.has(fam)) row[gStart + sibToGroup.get(fam)] = 1;
+          }
+        } else {
+          if (p.category && catToGroup.has(p.category)) {
+            row[gStart + catToGroup.get(p.category)] = 1;
+          } else if (p.category) {
+            const fam = siblingMatcher(p.category);
+            if (fam && sibToGroup.has(fam)) row[gStart + sibToGroup.get(fam)] = 1;
+          }
+        }
+        return row;
+      };
+
+      const X = train.map(buildRow);
+      const rawY = train.map((p) => Math.log(p.mcap_usd));
+      const usePrior = slopePriorTarget !== null && perTierSlopes === 'none';
+      const y = usePrior
+        ? rawY.map((yi, i) => yi - slopePriorTarget * (logTvls[i] - meanLogTvl))
+        : rawY;
+
+      const penalties = [0]; // alpha0 unpenalized
+      if (perTierSlopes === 'none') {
+        penalties.push(usePrior ? slopePriorLambda : 1e-8);
+      } else if (perTierSlopes === 'free') {
+        penalties.push(1e-8, 1e-8, 1e-8);
+      } else {
+        penalties.push(1e-8, slopeDeltaLambda, slopeDeltaLambda, slopeDeltaLambda);
+      }
+      for (const grp of activeGroups) {
+        const baseLam = grp.kind === 'category' ? lambdaCat : lambdaSib;
+        const pen =
+          adaptivePenalty === 'inv_sqrt_n'
+            ? baseLam * Math.sqrt(5 / Math.max(1, grp.count))
+            : baseLam;
+        penalties.push(pen);
+      }
+
+      let beta;
+      if (winsorResBounds !== null) {
+        const initBeta = fitHuberIRLS(X, y, penalties, huberDelta);
+        if (initBeta === null) {
+          beta = null;
+        } else {
+          const initPreds = X.map((row) => {
+            let s = 0;
+            for (let j = 0; j < initBeta.length; j++) s += row[j] * initBeta[j];
+            return s;
+          });
+          const res = y.map((yi, i) => yi - initPreds[i]);
+          const wRes = winsorize(res, winsorResBounds[0], winsorResBounds[1]);
+          const yWins = initPreds.map((pi, i) => pi + wRes[i]);
+          beta = fitWeightedRidge(X, yWins, new Array(train.length).fill(1), penalties);
+        }
+      } else if (loss === 'tukey') {
+        beta = fitTukeyBiweightIRLS(X, y, penalties, tukeyC);
+      } else {
+        beta = fitHuberIRLS(X, y, penalties, huberDelta);
+      }
+
+      if (beta !== null && usePrior) {
+        beta = [...beta];
+        beta[1] += slopePriorTarget;
+      }
+
+      return { beta, meanLogTvl, catToGroup, sibToGroup, activeGroups, tierOf };
+    },
+    predict(p, fitted) {
+      const { beta, meanLogTvl, catToGroup, sibToGroup, activeGroups, tierOf } = fitted;
+      if (beta === null) return 1;
+      const x = Math.log(p.tvl_usd) - meanLogTvl;
+      const tier = tierOf(p);
+      const row = [1];
+      if (perTierSlopes === 'none') {
+        row.push(x);
+      } else if (perTierSlopes === 'free') {
+        row.push(tier === 0 ? x : 0, tier === 1 ? x : 0, tier === 2 ? x : 0);
+      } else {
+        row.push(x, tier === 0 ? x : 0, tier === 1 ? x : 0, tier === 2 ? x : 0);
+      }
+      const gStart = row.length;
+      for (let g = 0; g < activeGroups.length; g++) row.push(0);
+
+      if (nestedSiblings) {
+        if (p.category) {
+          if (catToGroup.has(p.category)) row[gStart + catToGroup.get(p.category)] = 1;
+          const fam = siblingMatcher(p.category);
+          if (fam && sibToGroup.has(fam)) row[gStart + sibToGroup.get(fam)] = 1;
+        }
+      } else {
+        if (p.category && catToGroup.has(p.category)) {
+          row[gStart + catToGroup.get(p.category)] = 1;
+        } else if (p.category) {
+          const fam = siblingMatcher(p.category);
+          if (fam && sibToGroup.has(fam)) row[gStart + sibToGroup.get(fam)] = 1;
+        }
+      }
+
+      let logPred = 0;
+      for (let j = 0; j < beta.length; j++) logPred += row[j] * beta[j];
+      return clampPred(Math.exp(logPred));
+    },
+  };
+}
+
+/**
+ * Data-driven sibling clustering inside Huber-Ridge:
+ * Sparse categories (n < minComparables in train fold) are grouped deterministically into
+ * K quantile clusters by their training median log(mcap/TVL) (or residual after global slope).
+ * Unseen test categories fall back to global (gamma = 0).
+ */
+function makeDataDrivenSiblingVariant({
+  id,
+  family,
+  label,
+  params = {},
+  numClusters = 2,
+  useResidual = true,
+  minComparables = MIN_CATEGORY_COMPARABLES,
+  ridgeLambda = 10,
+  huberDelta = 1.345,
+}) {
+  return {
+    id,
+    family,
+    label,
+    params,
+    fit(train) {
+      const catRows = new Map();
+      for (const p of train) {
+        if (p.category) {
+          if (!catRows.has(p.category)) catRows.set(p.category, []);
+          catRows.get(p.category).push(p);
+        }
+      }
+
+      const logTvls = train.map((p) => Math.log(p.tvl_usd));
+      const logMcaps = train.map((p) => Math.log(p.mcap_usd));
+      const meanLogTvl = mean(logTvls);
+
+      // Compute preliminary global slope if clustering by log-residual
+      let initSlope = 1.0;
+      if (useResidual) {
+        const X0 = logTvls.map((lt) => [1, lt - meanLogTvl]);
+        const b0 = fitHuberIRLS(X0, logMcaps, [0, 1e-8], huberDelta);
+        initSlope = b0 ? b0[1] : 0.5;
+      }
+
+      const activeGroups = [];
+      const catToGroup = new Map();
+      const sparseCatScores = [];
+
+      for (const cat of [...catRows.keys()].sort(compareCodeUnits)) {
+        const rows = catRows.get(cat);
+        if (rows.length >= minComparables) {
+          const gIdx = activeGroups.length;
+          activeGroups.push(`cat:${cat}`);
+          catToGroup.set(cat, gIdx);
+        } else {
+          const vals = rows.map((p) => Math.log(p.mcap_usd) - initSlope * Math.log(p.tvl_usd));
+          sparseCatScores.push({ cat, score: median(vals) });
+        }
+      }
+
+      // Deterministic sort by score asc, then category code-unit asc
+      sparseCatScores.sort((a, b) => a.score - b.score || compareCodeUnits(a.cat, b.cat));
+      const sparseCatToCluster = new Map();
+      const clusterToGroup = new Map();
+      if (sparseCatScores.length >= numClusters) {
+        for (let k = 0; k < numClusters; k++) {
+          const gIdx = activeGroups.length;
+          activeGroups.push(`dd_cluster:${k}`);
+          clusterToGroup.set(k, gIdx);
+        }
+        for (let i = 0; i < sparseCatScores.length; i++) {
+          const k = Math.min(numClusters - 1, Math.floor((i * numClusters) / sparseCatScores.length));
+          sparseCatToCluster.set(sparseCatScores[i].cat, k);
+        }
+      }
+
+      const groupOf = (p) => {
+        if (!p.category) return -1;
+        if (catToGroup.has(p.category)) return catToGroup.get(p.category);
+        if (sparseCatToCluster.has(p.category)) {
+          return clusterToGroup.get(sparseCatToCluster.get(p.category));
+        }
+        return -1;
+      };
+
+      const X = train.map((p, i) => {
+        const row = new Array(2 + activeGroups.length).fill(0);
+        row[0] = 1;
+        row[1] = logTvls[i] - meanLogTvl;
+        const gIdx = groupOf(p);
+        if (gIdx >= 0) row[2 + gIdx] = 1;
+        return row;
+      });
+      const penalties = X[0].map((_, j) => (j === 0 ? 0 : j === 1 ? 1e-8 : ridgeLambda));
+      const beta = fitHuberIRLS(X, logMcaps, penalties, huberDelta);
+
+      return { beta, meanLogTvl, catToGroup, sparseCatToCluster, clusterToGroup, numGroups: activeGroups.length };
+    },
+    predict(p, fitted) {
+      const { beta, meanLogTvl, catToGroup, sparseCatToCluster, clusterToGroup, numGroups } = fitted;
+      if (beta === null) return 1;
+      const row = new Array(2 + numGroups).fill(0);
+      row[0] = 1;
+      row[1] = Math.log(p.tvl_usd) - meanLogTvl;
+      let gIdx = -1;
+      if (p.category) {
+        if (catToGroup.has(p.category)) gIdx = catToGroup.get(p.category);
+        else if (sparseCatToCluster.has(p.category)) {
+          gIdx = clusterToGroup.get(sparseCatToCluster.get(p.category));
+        }
+      }
+      if (gIdx >= 0) row[2 + gIdx] = 1;
+      let logPred = 0;
+      for (let j = 0; j < beta.length; j++) logPred += row[j] * beta[j];
+      return clampPred(Math.exp(logPred));
+    },
+  };
+}
+
+/**
+ * Two-stage robust median-of-log-residuals with principled shrinkage toward 0:
+ *   1) Fit Huber global (or within-cat) log-log slope beta and intercept alpha0
+ *   2) Compute log-residuals r_i = log(mcap_i) - (alpha0 + beta*(log(tvl_i) - mean_log_tvl))
+ *   3) Group residual = median(r_g) shrunk toward 0 by shrinkFn(n_g):
+ *      - 'inv_sqrt': 1 - 1 / sqrt(n_g + 1)
+ *      - 'emp_bayes': n_g / (n_g + k)
+ */
+function makeMedianResidualShrunkVariant({
+  id,
+  family,
+  label,
+  params = {},
+  shrinkMode = 'inv_sqrt', // 'inv_sqrt' | 'emp_bayes'
+  shrinkK = 10,
+  minComparables = MIN_CATEGORY_COMPARABLES,
+  siblingMatcher = matchSiblingFamily,
+  huberDelta = 1.345,
+}) {
+  return {
+    id,
+    family,
+    label,
+    params,
+    fit(train) {
+      const logTvls = train.map((p) => Math.log(p.tvl_usd));
+      const logMcaps = train.map((p) => Math.log(p.mcap_usd));
+      const meanLogTvl = mean(logTvls);
+
+      // Fit Huber global slope & intercept
+      const X0 = logTvls.map((lt) => [1, lt - meanLogTvl]);
+      const b0 = fitHuberIRLS(X0, logMcaps, [0, 1e-8], huberDelta);
+      const alpha0 = b0 ? b0[0] : mean(logMcaps);
+      const beta = b0 ? b0[1] : 0.5;
+
+      const byCat = new Map();
+      const bySib = new Map();
+      for (let i = 0; i < train.length; i++) {
+        const p = train[i];
+        const res = logMcaps[i] - (alpha0 + beta * (logTvls[i] - meanLogTvl));
+        if (p.category) {
+          if (!byCat.has(p.category)) byCat.set(p.category, []);
+          byCat.get(p.category).push(res);
+          const fam = siblingMatcher(p.category);
+          if (fam) {
+            if (!bySib.has(fam)) bySib.set(fam, []);
+            bySib.get(fam).push(res);
+          }
+        }
+      }
+
+      const shrink = (val, n) => {
+        if (shrinkMode === 'inv_sqrt') return val * (1 - 1 / Math.sqrt(n + 1));
+        return val * (n / (n + shrinkK));
+      };
+
+      const catGammas = {};
+      const sibGammas = {};
+      for (const cat of [...byCat.keys()].sort(compareCodeUnits)) {
+        const arr = byCat.get(cat);
+        if (arr.length >= minComparables) {
+          catGammas[cat] = shrink(median(arr), arr.length);
+        }
+      }
+      for (const fam of [...bySib.keys()].sort(compareCodeUnits)) {
+        const arr = bySib.get(fam);
+        if (arr.length >= minComparables) {
+          sibGammas[fam] = shrink(median(arr), arr.length);
+        }
+      }
+      return { alpha0, beta, meanLogTvl, catGammas, sibGammas };
+    },
+    predict(p, fitted) {
+      let gamma = 0;
+      if (p.category) {
+        if (Object.prototype.hasOwnProperty.call(fitted.catGammas, p.category)) {
+          gamma = fitted.catGammas[p.category];
+        } else {
+          const fam = siblingMatcher(p.category);
+          if (fam && Object.prototype.hasOwnProperty.call(fitted.sibGammas, fam)) {
+            gamma = fitted.sibGammas[fam];
+          }
+        }
+      }
+      const logPred = fitted.alpha0 + fitted.beta * (Math.log(p.tvl_usd) - fitted.meanLogTvl) + gamma;
+      return clampPred(Math.exp(logPred));
+    },
+  };
+}
+
 // ---------------------------------------------------------------- metrics & evaluation
 
 function summarizePredictions(pairs) {
@@ -857,6 +1361,55 @@ function checkAdoption(res, baseline) {
     pass,
     improves_spearman: improvesSpearman,
     improves_mdape: improvesMdape,
+    folds_non_double_regress: foldsNonDoubleRegress,
+    folds_both_better: foldsBothBetter,
+    folds_mdape_better: foldsMdapeBetter,
+    folds_spearman_better: foldsSpearmanBetter,
+    fold_pattern: foldCodes.join(' '),
+  };
+}
+
+/** Session-2 acceptance check vs calibrated-5 (g_loglog_huber_ridge10):
+ *  Beat calibrated-5 on Spearman AND do not regress MdAPE by more than 2 pp (or beat on BOTH). */
+function checkAdoptionCal5(res, cal5) {
+  const agg = res.aggregate;
+  const baseAgg = cal5.aggregate;
+  const improvesSpearman = agg.spearman > baseAgg.spearman;
+  const improvesMdape = agg.mdape_pct < baseAgg.mdape_pct;
+  const withinMdapeTolerance = agg.mdape_pct <= baseAgg.mdape_pct + 2.0;
+
+  let foldsNonDoubleRegress = 0;
+  let foldsBothBetter = 0;
+  let foldsMdapeBetter = 0;
+  let foldsSpearmanBetter = 0;
+  const foldCodes = [];
+
+  for (let f = 0; f < FOLDS; f++) {
+    const pf = res.per_fold[f];
+    const bf = cal5.per_fold[f];
+    const mBetter = pf.mdape_pct < bf.mdape_pct;
+    const mWorse = pf.mdape_pct > bf.mdape_pct;
+    const sBetter = pf.spearman > bf.spearman;
+    const sWorse = pf.spearman < bf.spearman;
+    const doubleRegress = mWorse && sWorse;
+    if (!doubleRegress) foldsNonDoubleRegress++;
+    if (mBetter && sBetter) foldsBothBetter++;
+    if (mBetter) foldsMdapeBetter++;
+    if (sBetter) foldsSpearmanBetter++;
+    const mc = mBetter ? '+' : mWorse ? '-' : '=';
+    const sc = sBetter ? '+' : sWorse ? '-' : '=';
+    foldCodes.push(`${mc}${sc}`);
+  }
+
+  const pass = improvesSpearman && withinMdapeTolerance;
+  return {
+    pass,
+    beats_both: improvesSpearman && improvesMdape,
+    improves_spearman: improvesSpearman,
+    improves_mdape: improvesMdape,
+    within_2pp_mdape: withinMdapeTolerance,
+    delta_mdape_pp: round4(agg.mdape_pct - baseAgg.mdape_pct),
+    delta_spearman: round4(agg.spearman - baseAgg.spearman),
     folds_non_double_regress: foldsNonDoubleRegress,
     folds_both_better: foldsBothBetter,
     folds_mdape_better: foldsMdapeBetter,
@@ -1415,6 +1968,385 @@ function buildVariants() {
     }),
   );
 
+  // ================================================================
+  // Session 2 (2026-12-03): NEW model variants not in the original 62
+  // ================================================================
+  const refHuberRidge10 = list.find((v) => v.id === 'g_loglog_huber_ridge10');
+  const refGmeanW5Min8 = list.find((v) => v.id === 'g_gmean_winsor5_min8');
+  const refWinsor595Gmean = list.find((v) => v.id === 'c_winsor_5_95_gmean');
+
+  // (a) h_blend: Log-space ensemble blends of Huber-Ridge (cal-5) + Winsorized Geom-Mean ratio
+  for (const w of [0.25, 0.5, 0.75]) {
+    list.push(
+      makeLogBlendVariant({
+        id: `h_blend_hr${Math.round(w * 100)}_gm${Math.round((1 - w) * 100)}`,
+        family: 'h_blend',
+        label: `Log-blend ${w.toFixed(2)}*HuberRidge10 + ${(1 - w).toFixed(2)}*GmeanW5Min8`,
+        params: { weight_hr: w, weight_gm: 1 - w, model_b: 'g_gmean_winsor5_min8' },
+        variantA: refHuberRidge10,
+        variantB: refGmeanW5Min8,
+        weightA: w,
+      }),
+    );
+  }
+  for (const w of [0.5, 0.75]) {
+    list.push(
+      makeLogBlendVariant({
+        id: `h_blend_c595_hr${Math.round(w * 100)}`,
+        family: 'h_blend',
+        label: `Log-blend ${w.toFixed(2)}*HuberRidge10 + ${(1 - w).toFixed(2)}*Winsor595Gmean`,
+        params: { weight_hr: w, weight_gm: 1 - w, model_b: 'c_winsor_5_95_gmean' },
+        variantA: refHuberRidge10,
+        variantB: refWinsor595Gmean,
+        weightA: w,
+      }),
+    );
+  }
+
+  // (b) i_tier: Per-tier slopes & tier-specific Ridge lambdas
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'i_tier_slopes_free',
+      family: 'i_tier',
+      label: 'Per-tier free slopes (cat/sib/glob) + Huber-Ridge lam=10',
+      params: { perTierSlopes: 'free', lambdaCat: 10, lambdaSib: 10 },
+      perTierSlopes: 'free',
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  for (const sLam of [5, 10, 20]) {
+    list.push(
+      makeEnhancedLogLogVariant({
+        id: `i_tier_slopes_reg${sLam}`,
+        family: 'i_tier',
+        label: `Per-tier shrunk slopes (slopeLam=${sLam}) + Huber-Ridge lam=10`,
+        params: { perTierSlopes: 'shrunk', slopeDeltaLambda: sLam, lambdaCat: 10, lambdaSib: 10 },
+        perTierSlopes: 'shrunk',
+        slopeDeltaLambda: sLam,
+        lambdaCat: 10,
+        lambdaSib: 10,
+      }),
+    );
+  }
+  for (const [lc, ls] of [
+    [10, 5],
+    [10, 20],
+    [10, 30],
+    [5, 20],
+    [20, 10],
+  ]) {
+    list.push(
+      makeEnhancedLogLogVariant({
+        id: `i_tlam_c${lc}_s${ls}`,
+        family: 'i_tier',
+        label: `Tier-specific Ridge lambdas (lam_cat=${lc}, lam_sib=${ls})`,
+        params: { lambdaCat: lc, lambdaSib: ls },
+        lambdaCat: lc,
+        lambdaSib: ls,
+      }),
+    );
+  }
+
+  // (c) j_sib: Better sibling schemes inside Huber-Ridge
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'j_sib_nested_l10',
+      family: 'j_sib',
+      label: 'Nested hierarchical sibling+cat intercepts (lam=10)',
+      params: { nestedSiblings: true, lambdaCat: 10, lambdaSib: 10 },
+      nestedSiblings: true,
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'j_sib_nested_c10_s5',
+      family: 'j_sib',
+      label: 'Nested hierarchical sibling+cat (lam_cat=10, lam_sib=5)',
+      params: { nestedSiblings: true, lambdaCat: 10, lambdaSib: 5 },
+      nestedSiblings: true,
+      lambdaCat: 10,
+      lambdaSib: 5,
+    }),
+  );
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'j_sib_nested_l20',
+      family: 'j_sib',
+      label: 'Nested hierarchical sibling+cat intercepts (lam=20)',
+      params: { nestedSiblings: true, lambdaCat: 20, lambdaSib: 20 },
+      nestedSiblings: true,
+      lambdaCat: 20,
+      lambdaSib: 20,
+    }),
+  );
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'j_sib_merged_hr10',
+      family: 'j_sib',
+      label: 'Merged expanded sibling families inside Huber-Ridge (lam=10)',
+      params: { siblings: 'merged_expanded', nestedSiblings: false, lambdaCat: 10, lambdaSib: 10 },
+      siblingMatcher: matchMergedExpanded,
+      nestedSiblings: false,
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'j_sib_merged_nested_l10',
+      family: 'j_sib',
+      label: 'Merged expanded siblings + nested hierarchical Huber-Ridge (lam=10)',
+      params: { siblings: 'merged_expanded', nestedSiblings: true, lambdaCat: 10, lambdaSib: 10 },
+      siblingMatcher: matchMergedExpanded,
+      nestedSiblings: true,
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  for (const lam of [15, 20]) {
+    list.push(
+      makeEnhancedLogLogVariant({
+        id: `j_sib_merged_nested_l${lam}`,
+        family: 'j_sib',
+        label: `Merged expanded siblings + nested hierarchical Huber-Ridge (lam=${lam})`,
+        params: { siblings: 'merged_expanded', nestedSiblings: true, lambdaCat: lam, lambdaSib: lam },
+        siblingMatcher: matchMergedExpanded,
+        nestedSiblings: true,
+        lambdaCat: lam,
+        lambdaSib: lam,
+      }),
+    );
+  }
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'j_sib_split_vault_hr10',
+      family: 'j_sib',
+      label: 'Split Curators vs Yield + RWA/Stable/Pred families in Huber-Ridge',
+      params: { siblings: 'split_expanded', nestedSiblings: false, lambdaCat: 10, lambdaSib: 10 },
+      siblingMatcher: matchSplitExpanded,
+      nestedSiblings: false,
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'j_sib_split_nested_l10',
+      family: 'j_sib',
+      label: 'Split Curators vs Yield + nested hierarchical Huber-Ridge (lam=10)',
+      params: { siblings: 'split_expanded', nestedSiblings: true, lambdaCat: 10, lambdaSib: 10 },
+      siblingMatcher: matchSplitExpanded,
+      nestedSiblings: true,
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  for (const lam of [5, 15, 20]) {
+    list.push(
+      makeEnhancedLogLogVariant({
+        id: `j_sib_split_nested_l${lam}`,
+        family: 'j_sib',
+        label: `Split Curators vs Yield + nested hierarchical Huber-Ridge (lam=${lam})`,
+        params: { siblings: 'split_expanded', nestedSiblings: true, lambdaCat: lam, lambdaSib: lam },
+        siblingMatcher: matchSplitExpanded,
+        nestedSiblings: true,
+        lambdaCat: lam,
+        lambdaSib: lam,
+      }),
+    );
+  }
+  const refSplitNested10 = list.find((v) => v.id === 'j_sib_split_nested_l10');
+  for (const w of [0.5, 0.75]) {
+    list.push(
+      makeLogBlendVariant({
+        id: `h_blend_split_hr${Math.round(w * 100)}`,
+        family: 'h_blend',
+        label: `Log-blend ${w.toFixed(2)}*SplitNestedHR10 + ${(1 - w).toFixed(2)}*GmeanW5Min8`,
+        params: { weight_hr: w, weight_gm: 1 - w, model_a: 'j_sib_split_nested_l10', model_b: 'g_gmean_winsor5_min8' },
+        variantA: refSplitNested10,
+        variantB: refGmeanW5Min8,
+        weightA: w,
+      }),
+    );
+  }
+  for (const k of [2, 3]) {
+    list.push(
+      makeDataDrivenSiblingVariant({
+        id: `j_sib_dd_res_k${k}`,
+        family: 'j_sib',
+        label: `Data-driven sparse category clusters K=${k} (by residual) + Huber-Ridge`,
+        params: { numClusters: k, useResidual: true, ridgeLambda: 10 },
+        numClusters: k,
+        useResidual: true,
+        ridgeLambda: 10,
+      }),
+    );
+    list.push(
+      makeDataDrivenSiblingVariant({
+        id: `j_sib_dd_ratio_k${k}`,
+        family: 'j_sib',
+        label: `Data-driven sparse category clusters K=${k} (by log-ratio) + Huber-Ridge`,
+        params: { numClusters: k, useResidual: false, ridgeLambda: 10 },
+        numClusters: k,
+        useResidual: false,
+        ridgeLambda: 10,
+      }),
+    );
+  }
+
+  // (d) k_robust: Untried Huber (delta, lambda) grid & Tukey biweight IRLS
+  for (const lam of [15, 20, 30, 50]) {
+    list.push(
+      makeEnhancedLogLogVariant({
+        id: `k_huber_d1345_l${lam}`,
+        family: 'k_robust',
+        label: `Huber delta=1.345 + Ridge lam=${lam}`,
+        params: { loss: 'huber', huberDelta: 1.345, lambda: lam },
+        huberDelta: 1.345,
+        lambdaCat: lam,
+        lambdaSib: lam,
+      }),
+    );
+  }
+  for (const delta of [1.0, 2.0]) {
+    const dTag = String(delta).replace('.', '');
+    for (const lam of [5, 10, 20, 30]) {
+      list.push(
+        makeEnhancedLogLogVariant({
+          id: `k_huber_d${dTag}_l${lam}`,
+          family: 'k_robust',
+          label: `Huber delta=${delta.toFixed(1)} + Ridge lam=${lam}`,
+          params: { loss: 'huber', huberDelta: delta, lambda: lam },
+          huberDelta: delta,
+          lambdaCat: lam,
+          lambdaSib: lam,
+        }),
+      );
+    }
+  }
+  for (const lam of [5, 10, 20, 30]) {
+    list.push(
+      makeEnhancedLogLogVariant({
+        id: `k_tukey_c4685_l${lam}`,
+        family: 'k_robust',
+        label: `Tukey biweight MM (c=4.685) + Ridge lam=${lam}`,
+        params: { loss: 'tukey', tukeyC: 4.685, lambda: lam },
+        loss: 'tukey',
+        tukeyC: 4.685,
+        lambdaCat: lam,
+        lambdaSib: lam,
+      }),
+    );
+  }
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'k_tukey_c35_l10',
+      family: 'k_robust',
+      label: 'Tukey biweight MM (c=3.5) + Ridge lam=10',
+      params: { loss: 'tukey', tukeyC: 3.5, lambda: 10 },
+      loss: 'tukey',
+      tukeyC: 3.5,
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+
+  // (e) l_other: Principled alternatives (minComparables=8, all-cats nested Ridge, adaptive 1/sqrt(n) penalty,
+  //     median-of-log-residuals shrunk, winsorized residuals, slope prior toward 1.0)
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'l_hr10_min8',
+      family: 'l_other',
+      label: 'Huber-Ridge (lam=10) with MIN_CATEGORY_COMPARABLES=8',
+      params: { minComparables: 8, lambda: 10 },
+      minComparables: 8,
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'l_hr10_allcats_nested',
+      family: 'l_other',
+      label: 'Nested Huber-Ridge (lam=10) on ALL categories (min=1)',
+      params: { minComparables: 1, nestedSiblings: true, lambda: 10 },
+      minComparables: 1,
+      nestedSiblings: true,
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'l_hr20_allcats_nested',
+      family: 'l_other',
+      label: 'Nested Huber-Ridge (lam=20) on ALL categories (min=1)',
+      params: { minComparables: 1, nestedSiblings: true, lambda: 20 },
+      minComparables: 1,
+      nestedSiblings: true,
+      lambdaCat: 20,
+      lambdaSib: 20,
+    }),
+  );
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'l_hr10_inv_sqrt_n',
+      family: 'l_other',
+      label: 'Huber-Ridge with adaptive penalty lam*sqrt(5/n_g)',
+      params: { adaptivePenalty: 'inv_sqrt_n', lambda: 10 },
+      adaptivePenalty: 'inv_sqrt_n',
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  list.push(
+    makeEnhancedLogLogVariant({
+      id: 'l_winsor_res5_ridge10',
+      family: 'l_other',
+      label: 'Winsorize [p5,p95] log-residuals then Ridge lam=10',
+      params: { winsorResBounds: [0.05, 0.95], lambda: 10 },
+      winsorResBounds: [0.05, 0.95],
+      lambdaCat: 10,
+      lambdaSib: 10,
+    }),
+  );
+  list.push(
+    makeMedianResidualShrunkVariant({
+      id: 'l_medres_inv_sqrt',
+      family: 'l_other',
+      label: 'Huber slope + group median residual * (1 - 1/sqrt(n+1))',
+      params: { shrinkMode: 'inv_sqrt', minComparables: 5 },
+      shrinkMode: 'inv_sqrt',
+    }),
+  );
+  list.push(
+    makeMedianResidualShrunkVariant({
+      id: 'l_medres_eb_k10',
+      family: 'l_other',
+      label: 'Huber slope + group median residual * n/(n+10)',
+      params: { shrinkMode: 'emp_bayes', shrinkK: 10, minComparables: 5 },
+      shrinkMode: 'emp_bayes',
+      shrinkK: 10,
+    }),
+  );
+  for (const spLam of [50, 100, 200]) {
+    list.push(
+      makeEnhancedLogLogVariant({
+        id: `l_slope_prior1_l${spLam}`,
+        family: 'l_other',
+        label: `Huber-Ridge lam=10 + slope prior toward 1.0 (spLam=${spLam})`,
+        params: { slopePriorTarget: 1.0, slopePriorLambda: spLam, lambda: 10 },
+        slopePriorTarget: 1.0,
+        slopePriorLambda: spLam,
+        lambdaCat: 10,
+        lambdaSib: 10,
+      }),
+    );
+  }
+
   return list;
 }
 
@@ -1494,9 +2426,11 @@ for (let f = 0; f < FOLDS; f++) {
   assertExact(`no_adj.fold${f}.spearman`, baseWithout.per_fold[f].spearman, refPerFold[f].without_adjustments.spearman);
 }
 
-// Compute adoption checks vs baseline_with_adj
+// Compute adoption checks vs baseline_with_adj (Session 1) and vs calibrated-5 (Session 2)
+const cal5Res = results.find((r) => r.id === 'g_loglog_huber_ridge10');
 for (const r of results) {
   r.adoption = checkAdoption(r, baseWith);
+  r.adoption_cal5 = checkAdoptionCal5(r, cal5Res);
 }
 
 // Print compact summary table
@@ -1508,19 +2442,20 @@ const fmtBias = (v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
 process.stdout.write(
   `Baseline reproduction: EXACT MATCH (${reproChecks.length}/${reproChecks.length} checks passed)\n` +
     `  with-adj: MdAPE=${baseWith.aggregate.mdape_pct}%, Bias=${baseWith.aggregate.median_signed_error_pct}%, Rho=${baseWith.aggregate.spearman}\n` +
-    `  no-adj:   MdAPE=${baseWithout.aggregate.mdape_pct}%, Bias=${baseWithout.aggregate.median_signed_error_pct}%, Rho=${baseWithout.aggregate.spearman}\n\n`,
+    `  no-adj:   MdAPE=${baseWithout.aggregate.mdape_pct}%, Bias=${baseWithout.aggregate.median_signed_error_pct}%, Rho=${baseWithout.aggregate.spearman}\n` +
+    `  cal-5:    MdAPE=${cal5Res.aggregate.mdape_pct}%, Bias=${cal5Res.aggregate.median_signed_error_pct}%, Rho=${cal5Res.aggregate.spearman}\n\n`,
 );
 
 const header = [
-  padR('ID', 26),
+  padR('ID', 28),
   padL('MdAPE', 8),
   padL('Bias', 9),
   padL('Rho', 7),
   padL('<=25%', 7),
   padL('<=50%', 7),
-  padL('NonDR', 5),
-  padR('Folds(M/S)', 15),
-  padR('PASS', 4),
+  padL('NDR5', 5),
+  padR('FoldsVsCal5', 15),
+  padR('S2', 4),
 ].join('  ');
 
 process.stdout.write(`Token Radar Experiment Suite (5-fold CV, n=${comparables.length}, variants=${results.length})\n`);
@@ -1530,17 +2465,17 @@ process.stdout.write(`${'-'.repeat(header.length)}\n`);
 
 for (const r of results) {
   const m = r.aggregate;
-  const a = r.adoption;
+  const a2 = r.adoption_cal5;
   const line = [
-    padR(r.id, 26),
+    padR(r.id, 28),
     padL(fmtPct(m.mdape_pct), 8),
     padL(fmtBias(m.median_signed_error_pct), 9),
     padL(m.spearman.toFixed(4), 7),
     padL(fmtPct(m.within_25_pct), 7),
     padL(fmtPct(m.within_50_pct), 7),
-    padL(`${a.folds_non_double_regress}/5`, 5),
-    padR(a.fold_pattern, 15),
-    padR(a.pass ? 'PASS' : '-', 4),
+    padL(`${a2.folds_non_double_regress}/5`, 5),
+    padR(a2.fold_pattern, 15),
+    padR(a2.pass ? (a2.beats_both ? 'BOTH' : 'PASS') : '-', 4),
   ].join('  ');
   process.stdout.write(`${line}\n`);
 }
@@ -1549,11 +2484,17 @@ process.stdout.write(`${'-'.repeat(header.length)}\n`);
 const passing = results
   .filter((r) => r.adoption.pass)
   .sort((a, b) => a.aggregate.mdape_pct - b.aggregate.mdape_pct);
-process.stdout.write(`\nPassing variants (${passing.length}/${results.length}):\n`);
-for (const r of passing) {
+
+const passingCal5 = results
+  .filter((r) => r.adoption_cal5.pass)
+  .sort((a, b) => b.aggregate.spearman - a.aggregate.spearman || a.aggregate.mdape_pct - b.aggregate.mdape_pct);
+
+process.stdout.write(`\nSession-2 passing variants vs calibrated-5 (${passingCal5.length}/${results.length}):\n`);
+for (const r of passingCal5) {
   const m = r.aggregate;
+  const a2 = r.adoption_cal5;
   process.stdout.write(
-    `  ${padR(r.id, 26)} MdAPE=${m.mdape_pct.toFixed(4)}%  Rho=${m.spearman.toFixed(4)}  Bias=${fmtBias(m.median_signed_error_pct)}  <=25%=${m.within_25_pct.toFixed(2)}%  <=50%=${m.within_50_pct.toFixed(2)}%  Folds=[${r.adoption.fold_pattern}]\n`,
+    `  ${padR(r.id, 28)} MdAPE=${m.mdape_pct.toFixed(4)}% (${a2.delta_mdape_pp >= 0 ? '+' : ''}${a2.delta_mdape_pp.toFixed(2)}pp)  Rho=${m.spearman.toFixed(4)} (+${a2.delta_spearman.toFixed(4)})  Bias=${fmtBias(m.median_signed_error_pct)}  <=25%=${m.within_25_pct.toFixed(2)}%  <=50%=${m.within_50_pct.toFixed(2)}%  NDR=${a2.folds_non_double_regress}/5 [${a2.fold_pattern}]${a2.beats_both ? ' [BEATS BOTH]' : ''}\n`,
   );
 }
 
@@ -1568,14 +2509,22 @@ const payload = {
     checks_passed: reproChecks.length,
     with_adjustments: baseWith.aggregate,
     without_adjustments: baseWithout.aggregate,
+    calibrated_5: cal5Res.aggregate,
   },
   adoption_rule: {
     spearman_gt: baseWith.aggregate.spearman,
     mdape_lt: baseWith.aggregate.mdape_pct,
     min_folds_without_double_regression: 3,
   },
+  adoption_rule_cal5: {
+    spearman_gt: cal5Res.aggregate.spearman,
+    mdape_le: round4(cal5Res.aggregate.mdape_pct + 2.0),
+    cal5_mdape: cal5Res.aggregate.mdape_pct,
+    prefer_folds_without_double_regression: 5,
+  },
   variant_count: results.length,
   passing_count: passing.length,
+  passing_cal5_count: passingCal5.length,
   variants: results,
 };
 

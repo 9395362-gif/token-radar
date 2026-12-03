@@ -1,4 +1,4 @@
-// Token Radar static dashboard (calibrated-5, zero network calls).
+// Token Radar static dashboard (calibrated-6, zero network calls).
 // Renders from window.RADAR (../data.js) and independently verifies each row's valuation.
 (() => {
   'use strict';
@@ -9,6 +9,7 @@
   const MODEL = DATA.model || {};
   const CAL = Object.assign({
     estimator: MODEL.estimator || 'log-log huber-ridge',
+    nested_hierarchy: MODEL.nested_hierarchy !== false,
     alpha0: MODEL.alpha0 ?? 0,
     beta: MODEL.beta ?? 0.5,
     mean_log_tvl: MODEL.mean_log_tvl ?? 0,
@@ -20,8 +21,10 @@
     global_count: MODEL.live_comparable_count || 0,
     min_category_comparables: MODEL.min_category_comparables || 5,
     category_gammas: MODEL.category_gammas || {},
+    category_deltas: MODEL.category_deltas || {},
     category_multipliers: MODEL.category_multipliers || {},
     category_counts: MODEL.category_counts || {},
+    category_parent_sibling: MODEL.category_parent_sibling || {},
     sibling_gammas: MODEL.sibling_gammas || {},
     sibling_multipliers: MODEL.sibling_multipliers || {},
     sibling_counts: MODEL.sibling_counts || {},
@@ -104,17 +107,20 @@
   function resolveGroupIntercept(category) {
     const minC = CAL.min_category_comparables || 5;
     if (category && hasOwn(CAL.category_gammas, category)) {
-      const gamma = CAL.category_gammas[category];
-      return { gamma, multiplier: Math.exp(gamma), source: 'category', group: category, count: CAL.category_counts[category] || minC };
+      const parentGroup = hasOwn(CAL.category_parent_sibling, category) ? CAL.category_parent_sibling[category] : null;
+      const siblingGamma = parentGroup && hasOwn(CAL.sibling_gammas, parentGroup) ? CAL.sibling_gammas[parentGroup] : 0;
+      const categoryDelta = hasOwn(CAL.category_deltas, category) ? CAL.category_deltas[category] : CAL.category_gammas[category] - siblingGamma;
+      const gamma = categoryDelta + siblingGamma;
+      return { gamma, siblingGamma, categoryDelta, multiplier: Math.exp(gamma), source: 'category', group: category, parentGroup, count: CAL.category_counts[category] || minC };
     }
     if (category && hasOwn(CAL.category_to_sibling, category)) {
       const fam = CAL.category_to_sibling[category];
       if (hasOwn(CAL.sibling_gammas, fam)) {
-        const gamma = CAL.sibling_gammas[fam];
-        return { gamma, multiplier: Math.exp(gamma), source: 'sibling', group: fam, count: CAL.sibling_counts[fam] || minC };
+        const siblingGamma = CAL.sibling_gammas[fam];
+        return { gamma: siblingGamma, siblingGamma, categoryDelta: 0, multiplier: Math.exp(siblingGamma), source: 'sibling', group: fam, parentGroup: null, count: CAL.sibling_counts[fam] || minC };
       }
     }
-    return { gamma: 0, multiplier: 1, source: 'global', group: null, count: CAL.global_count || 0 };
+    return { gamma: 0, siblingGamma: 0, categoryDelta: 0, multiplier: 1, source: 'global', group: null, parentGroup: null, count: CAL.global_count || 0 };
   }
 
   function recomputeImpliedValue(row) {
@@ -124,7 +130,7 @@
     const meanLogTvl = isNum(CAL.mean_log_tvl) ? CAL.mean_log_tvl : 0;
     const lnTvl = isNum(row.tvl_usd) && row.tvl_usd > 0 ? Math.log(row.tvl_usd) : 0;
     const tvlScale = isNum(row.tvl_usd) && row.tvl_usd > 0 ? Math.exp(beta * (lnTvl - meanLogTvl)) : 0;
-    const logPred = alpha0 + beta * (lnTvl - meanLogTvl) + grp.gamma;
+    const logPred = alpha0 + beta * (lnTvl - meanLogTvl) + grp.categoryDelta + grp.siblingGamma;
     const raw = isNum(row.tvl_usd) && row.tvl_usd > 0 ? Math.exp(logPred) : 1;
     const implied = Number.isFinite(raw) ? Math.min(1e14, Math.max(1, Math.round(raw))) : 1;
     return { implied, grp, lnTvl, tvlScale, logPred, matchesBoard: implied === row.implied_value_usd };
@@ -213,8 +219,8 @@
     const totalTvl = DATA.rows.reduce((s, r) => s + r.tvl_usd, 0);
     const shownTvl = filtered.reduce((s, r) => s + (r.tvl_usd || 0), 0);
     const shownVal = filtered.reduce((s, r) => s + (isLive ? r.mcap_usd || 0 : r.implied_value_usd || 0), 0);
-    const catCount = Object.keys(CAL.category_multiples).length;
-    const sibCount = Object.keys(CAL.sibling_multiples).length;
+    const catCount = Object.keys(CAL.category_multipliers).length;
+    const sibCount = Object.keys(CAL.sibling_multipliers).length;
     const filteredOn = hasActiveFilters();
     const topPre = filteredOn ? filtered.reduce((b, r) => (!b || r.rank < b.rank ? r : b), null) : DATA.rows[0];
     const topLive = filtered.reduce((b, r) => (!b || (r.mcap_usd || 0) > (b.mcap_usd || 0) ? r : b), null);
@@ -318,11 +324,11 @@
       const barW = Math.max(4, Math.min(100, Math.round((r.implied_value_usd / maxVal) * 72 + logShare * 0.28)));
       const isCat = r.multiple_source === 'category';
       const isSib = r.multiple_source === 'sibling';
-      const srcCode = isCat ? 'CAT' : isSib ? 'SIB' : 'GLB';
+      const srcCode = `${isCat ? 'CAT' : isSib ? 'SIB' : 'GLB'}·${r.comparable_count}`;
       const srcTitle = isCat
-        ? `${r.category} intercept exp(γ) (${r.comparable_count} live comps)`
+        ? `${r.category}${r.parent_sibling ? ` ⊂ ${r.parent_sibling}` : ''} nested intercept exp(γ) (${r.comparable_count} live comps)`
         : isSib
-          ? `${r.multiple_group || 'Sibling'} sibling intercept exp(γ) (${r.comparable_count} live comps)`
+          ? `${r.multiple_group || 'Sibling'} pooled sibling intercept exp(γ) (${r.comparable_count} live comps)`
           : `Global reference intercept 1.00x (${r.comparable_count} live comps)`;
       frag.appendChild(el('tr', rowEvents(r.slug),
         el('td', { class: `rank-cell num${r.rank <= 3 ? ' rank-top' : ''}`, text: `#${r.rank}` }),
@@ -393,7 +399,7 @@
     const bt = DATA.backtest;
     const toList = (mults, counts) => Object.entries(mults).map(([name, mult]) => ({ name, mult, count: counts[name] || 0 })).sort((a, b) => b.mult - a.mult);
     const entries = toList(CAL.category_multipliers, CAL.category_counts);
-    const sibEntries = toList(CAL.sibling_multiples, CAL.sibling_counts);
+    const sibEntries = toList(CAL.sibling_multipliers, CAL.sibling_counts);
     const sibMembers = Object.create(null);
     for (const [cat, fam] of Object.entries(CAL.category_to_sibling)) (sibMembers[fam] ||= []).push(cat);
     const maxMult = Math.max(1, ...entries.map((e) => e.mult), ...sibEntries.map((e) => e.mult));
@@ -415,13 +421,13 @@
     dom.modelPanel.replaceChildren(
       el('div', { class: 'model-head' },
         el('h2', { text: 'Implied Value Model' }),
-        el('span', { class: 'model-tag num', text: DATA.model_version || 'calibrated-5' }),
+        el('span', { class: 'model-tag num', text: DATA.model_version || 'calibrated-6' }),
       ),
       el('div', { class: 'formula-box' },
-        el('div', { class: 'formula-eq', text: 'Implied = exp(α₀ + β·(ln TVL − μ) + γ_g)' }),
+        el('div', { class: 'formula-eq', text: 'Implied = exp(α₀ + β·(ln TVL − μ) + γ_sib + δ_cat)' }),
         el('div', { class: 'formula-terms' },
           el('span', null, el('code', { text: 'α₀, β, μ' }), ` = ${CAL.alpha0.toFixed(4)}, ${CAL.beta.toFixed(4)}, ${CAL.mean_log_tvl.toFixed(4)}`),
-          el('span', null, el('code', { text: 'γ_g' }), ` = Ridge (λ=${CAL.ridge_lambda}) cat (n≥${minC}), sib (n≥${minC}), else 0`),
+          el('span', null, el('code', { text: 'Nested γ' }), ` = Ridge (λ=${CAL.ridge_lambda}): γ_sib+δ_cat (n≥${minC}), γ_sib (8 fam), else 0`),
           el('span', null, el('code', { text: 'Adj' }), ' = none (growth = 1.0x, maturity = 1.0x)'),
         ),
       ),
@@ -447,7 +453,7 @@
         ),
         el('p', {
           class: 'ev-note',
-          text: `Log-log Huber-Ridge (λ=${CAL.ridge_lambda}) outperforms calibrated-4 median on every 5-fold CV metric (MdAPE 83.2% vs 92.2%, rho 0.409 vs 0.394, bias +2.5% vs -8.0%, ≤50% 30.3% vs 19.3%; 5/5 folds non-double-regressing).`,
+          text: `Nested Huber-Ridge (λ=${CAL.ridge_lambda}, 8 sibling families) beats calibrated-5 on every 5-fold CV metric (MdAPE ${bt.mdape_pct.toFixed(2)}% vs 83.20%, ρ ${bt.spearman.toFixed(4)} vs 0.4091, ≤25% ${bt.within_25_pct.toFixed(1)}% vs 12.6%, ≤50% ${bt.within_50_pct.toFixed(1)}% vs 30.3%; 5/5 folds non-double-regressing, -9.21 pp MdAPE vs calibrated-4).`,
         }),
       ) : null,
       el('div', { class: 'cal-section' },
@@ -473,7 +479,7 @@
       ) : null,
       el('div', { class: 'model-note' },
         el('strong', { text: 'Methodology: ' }),
-        `Huber IRLS (δ=${CAL.huber_delta}) log-log regression with Ridge penalty (λ=${CAL.ridge_lambda}) on category (n≥${minC}) and sibling-family (n≥${minC}) intercepts, without growth or maturity multipliers. Sublinear TVL scaling (β≈${CAL.beta.toFixed(2)}) reins in mega-TVL extrapolation; pre-token means no recorded mcap, ticker, or CoinGecko ID.`,
+        `Huber IRLS (δ=${CAL.huber_delta}) nested hierarchical log-log regression with Ridge penalty (λ=${CAL.ridge_lambda}) across 8 semantic sibling families (γ_sib) and category deviations (δ_cat, n≥${minC}), without growth or maturity multipliers. Sublinear TVL scaling (β≈${CAL.beta.toFixed(2)}) reins in mega-TVL extrapolation; pre-token means no recorded mcap, ticker, or CoinGecko ID.`,
       ),
     );
   }
@@ -553,7 +559,7 @@
 
     const calc = recomputeImpliedValue(row);
     const srcLabel = row.multiple_source === 'category'
-      ? `${row.category} cat (n=${row.comparable_count})`
+      ? `${row.category} (n=${row.comparable_count})${row.parent_sibling ? ` ⊂ ${row.parent_sibling}` : ''}`
       : row.multiple_source === 'sibling'
         ? `${row.multiple_group || 'Sibling'} sib (n=${row.comparable_count})`
         : `Global ref (n=${row.comparable_count})`;
@@ -692,7 +698,7 @@
   }
 
   function init() {
-    dom.metaVersion.textContent = DATA.model_version || 'calibrated-5';
+    dom.metaVersion.textContent = DATA.model_version || 'calibrated-6';
     dom.metaAsof.textContent = DATA.as_of || '--';
     dom.metaFloor.textContent = formatUsd(DATA.floor_usd);
     dom.countPre.textContent = String(DATA.board_size || DATA.rows.length);

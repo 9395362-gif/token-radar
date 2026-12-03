@@ -1,4 +1,4 @@
-// Calibration backtest for Token Radar's log-log Huber-Ridge valuation model (calibrated-5).
+// Calibration backtest for Token Radar's nested log-log Huber-Ridge valuation model (calibrated-6).
 // Node 22+ standard library only, zero network calls, zero hardcoded protocol names.
 //
 // Evaluates 5-fold cross-validation (deterministic fold = index % 5 in slug code-unit order)
@@ -270,7 +270,7 @@ for (let i = 0; i < comparables.length; i++) {
 
 const estimatorResults = {};
 
-// ---------------------------------------------------------------- Primary: Log-log Huber-Ridge (calibrated-5)
+// ---------------------------------------------------------------- Primary: Nested Log-log Huber-Ridge (calibrated-6)
 {
   const allPairs = [];
   const tierCounts = { category: 0, sibling: 0, global: 0 };
@@ -460,7 +460,7 @@ const results = {
   units: 'error metrics (mdape_pct, mean_ape_pct, median_signed_error_pct) and within-band shares (within_25_pct, within_50_pct) are percentages on a 0-100 scale; spearman is rank correlation rho in [-1, 1]',
   methodology: {
     primary_model:
-      'log(mcap) = alpha0 + beta * (log(tvl) - mean_log_tvl) + gamma_g(category); Huber IRLS (delta=1.345 x MAD scale, max 40 iters, tol 1e-8) with Ridge L2 penalty (0 on alpha0, 1e-8 on beta, lambda=10 on category/sibling intercepts); no growth/maturity adjustments',
+      'log(mcap) = alpha0 + beta * (log(tvl) - mean_log_tvl) + gamma_sib + delta_cat (nested hierarchical intercepts across 8 semantic sibling families); Huber IRLS (delta=1.345 x MAD scale, max 40 iters, tol 1e-8) with Ridge L2 penalty (0 on alpha0, 1e-8 on beta, lambda=10 on sibling and category-deviation intercepts); no growth/maturity adjustments',
     comparables_filter: 'mcap_usd > 0 && tvl_usd > 0 && category !== "CEX"',
     comparable_count: comparables.length,
     folds: FOLDS,

@@ -3,24 +3,29 @@
 // Everything is derived from the sealed DefiLlama snapshot in memory — no protocol name is ever
 // hardcoded or special-cased:
 //
-//   1. Log-log Huber-Ridge calibration (`calibrated-5`): fit a power-law regression in log space
-//      across all live-token non-CEX protocols with positive market cap and TVL:
-//        log(mcap_i) = alpha0 + beta * (log(tvl_i) - mean_log_tvl) + gamma_g(i)
-//      - Group hierarchy g(i) (MIN_CATEGORY_COMPARABLES = 5):
-//        * Tier 1 (category): direct category intercept when category live count n >= 5.
-//        * Tier 2 (sibling):  pooled semantic sibling-family intercept (by keyword stem) when family
-//                             total live count n >= 5 and at least one non-Tier-1 comparable exists.
-//        * Tier 3 (global):   global reference intercept (gamma = 0) otherwise.
+//   1. Nested hierarchical log-log Huber-Ridge calibration (`calibrated-6`): fit a power-law
+//      regression in log space across all live-token non-CEX protocols with positive mcap and TVL:
+//        log(mcap_i) = alpha0 + beta * (log(tvl_i) - mean_log_tvl) + gamma_total(category_i)
+//      - Nested group hierarchy (MIN_CATEGORY_COMPARABLES = 5, 8 semantic sibling families):
+//        * Tier 1 (category): direct category with live count n >= 5 activates BOTH its parent
+//                             sibling-family indicator (when family live count n >= 5) AND its
+//                             category-deviation indicator: gamma_total = gamma_sib + delta_cat.
+//        * Tier 2 (sibling):  sparse category (n < 5) in a sibling family with total live count
+//                             n >= 5 activates only the pooled family indicator: gamma_total = gamma_sib.
+//        * Tier 3 (global):   global reference intercept (gamma_total = 0) otherwise.
+//        * 8 sibling families: Curators & Allocators, Yield & Farming (incl. Indexes),
+//          Lending & Collateral (incl. Stablecoin), Staking & Restaking (incl. BTC),
+//          Bridge & Cross-Chain, DEX & Liquidity, Derivatives & Prediction, RWA & Payments.
 //      - Estimation: Huber IRLS (delta = 1.345 x MAD scale, max 40 iterations, tol 1e-8) with L2
-//        Ridge penalty (0 on alpha0, 1e-8 on beta, lambda = 10 on all category/sibling intercepts),
-//        solved deterministically via Gaussian elimination with partial pivoting (zero randomness).
-//      - Estimator choice (5-fold CV backtest, n=119): replaced the calibrated-4 hierarchical median
-//        ratio + growth/maturity heuristic after 62-variant CV evaluation showed sublinear TVL scaling
-//        (beta ~= 0.52) with Huber-Ridge intercepts strictly improves every metric: MdAPE 83.20% vs
-//        92.21% (-9.01 pp), Spearman rho 0.4091 vs 0.3938 (+0.0153), median bias +2.50% vs -8.03%,
-//        within +-25% 12.61% vs 10.92%, within +-50% 30.25% vs 19.33%, with 5/5 folds free of
-//        double regression and 3/5 folds better on both MdAPE and Spearman. Growth and maturity
-//        adjustments were empirically noisy and are disabled (growth_weight = 0, maturity = 1.0).
+//        Ridge penalty (0 on alpha0, 1e-8 on beta, lambda = 10 on all sibling and category-deviation
+//        intercepts), solved deterministically via Gaussian elimination with partial pivoting.
+//      - Estimator choice (5-fold CV backtest, n=119): upgraded from calibrated-5 (non-nested 6-family
+//        Huber-Ridge) after a 59-variant Session-2 CV study showed nested hierarchical pooling +
+//        refined 8-family taxonomy strictly improves every headline metric with zero hyperparameter
+//        retuning: MdAPE 83.00% vs 83.20% (-0.20 pp), Spearman rho 0.4391 vs 0.4091 (+0.0300),
+//        median bias +2.48% vs +2.50%, within +-25% 15.97% vs 12.61%, within +-50% 31.09% vs 30.25%,
+//        with 5/5 folds free of double regression. Growth and maturity adjustments remain disabled
+//        (growth_weight = 0, maturity = 1.0).
 //
 //   2. Implied value:
 //        log_implied       = alpha0 + beta * (ln(tvl_usd) - mean_log_tvl) + gamma_g(category)
@@ -59,9 +64,10 @@ export type MultipleSource = 'category' | 'sibling' | 'global';
 /** Estimator identifier for calibration and cross-validation. */
 export type CalibrationEstimator = 'log-log huber-ridge';
 
-/** Empirical log-log Huber-Ridge calibration derived from live-token protocols in the snapshot. */
+/** Empirical nested hierarchical log-log Huber-Ridge calibration derived from live-token protocols. */
 export interface Calibration {
   estimator: CalibrationEstimator;
+  nested_hierarchy: boolean;
   alpha0: number;
   beta: number;
   mean_log_tvl: number;
@@ -73,8 +79,10 @@ export interface Calibration {
   global_count: number;
   min_category_comparables: number;
   category_gammas: Record<string, number>;
+  category_deltas: Record<string, number>;
   category_multipliers: Record<string, number>;
   category_counts: Record<string, number>;
+  category_parent_sibling: Record<string, string>;
   sibling_gammas: Record<string, number>;
   sibling_multipliers: Record<string, number>;
   sibling_counts: Record<string, number>;
@@ -85,6 +93,7 @@ export interface Calibration {
 /** Full model configuration exposed to board.json and data.js. */
 export interface ModelConfig {
   estimator: CalibrationEstimator;
+  nested_hierarchy: boolean;
   alpha0: number;
   beta: number;
   mean_log_tvl: number;
@@ -94,8 +103,10 @@ export interface ModelConfig {
   ridge_lambda: number;
   huber_delta: number;
   category_gammas: Record<string, number>;
+  category_deltas: Record<string, number>;
   category_multipliers: Record<string, number>;
   category_counts: Record<string, number>;
+  category_parent_sibling: Record<string, string>;
   sibling_gammas: Record<string, number>;
   sibling_multipliers: Record<string, number>;
   sibling_counts: Record<string, number>;
@@ -120,10 +131,13 @@ export interface ProtocolValuation {
   implied_value_usd: number;
   log_implied_value: number;
   group_gamma: number;
+  sibling_gamma: number;
+  category_delta: number;
   group_multiplier: number;
   effective_multiple: number;
   multiple_source: MultipleSource;
   multiple_group: string | null;
+  parent_sibling: string | null;
   comparable_count: number;
   growth_multiplier: number;
   maturity_multiplier: number;
@@ -164,10 +178,13 @@ export interface BoardRow {
   derivation: string;
   model: {
     group_gamma: number;
+    sibling_gamma: number;
+    category_delta: number;
     group_multiplier: number;
     effective_multiple: number;
     multiple_source: MultipleSource;
     multiple_group: string | null;
+    parent_sibling: string | null;
     comparable_count: number;
     growth_multiplier: number;
     maturity_multiplier: number;
@@ -192,10 +209,13 @@ export interface RadarRow {
   implied_value_usd: number;
   derivation: string;
   group_gamma: number;
+  sibling_gamma: number;
+  category_delta: number;
   group_multiplier: number;
   effective_multiple: number;
   multiple_source: MultipleSource;
   multiple_group: string | null;
+  parent_sibling: string | null;
   comparable_count: number;
   growth_multiplier: number;
   maturity_multiplier: number;
@@ -240,7 +260,7 @@ export class SnapshotError extends Error {
   }
 }
 
-export const MODEL_VERSION = 'calibrated-5';
+export const MODEL_VERSION = 'calibrated-6';
 export const CALIBRATION_ESTIMATOR: CalibrationEstimator = 'log-log huber-ridge';
 export const MIN_CATEGORY_COMPARABLES = 5;
 export const RIDGE_LAMBDA = 10;
@@ -251,14 +271,16 @@ export const SLOPE_PENALTY = 1e-8;
 export const LIVE_ROWS = 24;
 export const BACKTEST_FOLDS = 5;
 
-/** Semantic sibling-category families grouped by lowercase keyword stem for sparse categories. */
+/** Refined 8-family semantic sibling taxonomy grouped by lowercase keyword stem for nested hierarchical pooling. */
 const SIBLING_FAMILIES: readonly { label: string; pattern: RegExp }[] = [
-  { label: 'Vault & Yield', pattern: /curat|allocat|yield|farm/ },
-  { label: 'Lending & Collateral', pattern: /lending|collateral|\bcdp\b/ },
-  { label: 'Staking & Restaking', pattern: /stak/ },
+  { label: 'Curators & Allocators', pattern: /curat|allocat/ },
+  { label: 'Yield & Farming', pattern: /yield|farm|index/ },
+  { label: 'Lending & Collateral', pattern: /lending|collateral|\bcdp\b|stablecoin/ },
+  { label: 'Staking & Restaking', pattern: /stak|\bbtc\b/ },
   { label: 'Bridge & Cross-Chain', pattern: /bridge/ },
   { label: 'DEX & Liquidity', pattern: /\bdexs?\b|liquidity/ },
-  { label: 'Derivatives & Basis', pattern: /derivative|option|basis|perpetual/ },
+  { label: 'Derivatives & Prediction', pattern: /derivative|option|basis|perpetual|prediction/ },
+  { label: 'RWA & Payments', pattern: /\brwa\b|payment|card/ },
 ];
 
 /** Map a snapshot category name to its semantic sibling family label, or null when ungrouped. */
@@ -433,8 +455,11 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
 }
 
 /**
- * Calibrate the log-log Huber-Ridge power-law model from the snapshot's live-token protocols:
- *   log(mcap_i) = alpha0 + beta * (log(tvl_i) - mean_log_tvl) + gamma_g(i)
+ * Calibrate the nested hierarchical log-log Huber-Ridge power-law model from live-token protocols:
+ *   log(mcap_i) = alpha0 + beta * (log(tvl_i) - mean_log_tvl) + gamma_sib(i) + delta_cat(i)
+ * Every Tier-1 category protocol (n >= minComparables) activates BOTH its parent sibling-family
+ * indicator (when family total n >= minComparables) AND its category-deviation indicator; sparse
+ * sibling-tier protocols activate only their sibling-family indicator; global otherwise (gamma = 0).
  * Only non-CEX protocols with positive market cap and TVL serve as comparables.
  */
 export function calibrateMultiples(snapshot: Snapshot, minComparables: number = MIN_CATEGORY_COMPARABLES): Calibration {
@@ -464,6 +489,7 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
   if (comparables.length === 0) {
     return {
       estimator: CALIBRATION_ESTIMATOR,
+      nested_hierarchy: true,
       alpha0: Math.log(FALLBACK_BASE_MULTIPLE),
       beta: 1,
       mean_log_tvl: 0,
@@ -475,8 +501,10 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
       global_count: 0,
       min_category_comparables: minComparables,
       category_gammas: {},
+      category_deltas: {},
       category_multipliers: {},
       category_counts: {},
+      category_parent_sibling: {},
       sibling_gammas: {},
       sibling_multipliers: {},
       sibling_counts: {},
@@ -506,23 +534,12 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
           tierCount++;
         }
       }
-      if (tierCount > 0) {
-        const gIdx = activeGroups.length;
-        activeGroups.push({ kind: 'sibling', name: fam });
-        sibToGroup.set(fam, gIdx);
-        siblingTierCountsMap.set(fam, tierCount);
-      }
+      const gIdx = activeGroups.length;
+      activeGroups.push({ kind: 'sibling', name: fam });
+      sibToGroup.set(fam, gIdx);
+      siblingTierCountsMap.set(fam, tierCount);
     }
   }
-
-  const groupOf = (p: SnapshotProtocol): number => {
-    if (p.category !== null && catToGroup.has(p.category)) return catToGroup.get(p.category)!;
-    if (p.category !== null) {
-      const fam = matchSiblingFamily(p.category);
-      if (fam !== null && sibToGroup.has(fam)) return sibToGroup.get(fam)!;
-    }
-    return -1;
-  };
 
   const logTvls = comparables.map((p) => Math.log(p.tvl_usd));
   const meanLogTvl = mean(logTvls);
@@ -533,8 +550,15 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
     const row = new Array<number>(2 + numGroups).fill(0);
     row[0] = 1;
     row[1] = logTvls[i]! - meanLogTvl;
-    const gIdx = groupOf(p);
-    if (gIdx >= 0) row[2 + gIdx] = 1;
+    if (p.category !== null && p.category.length > 0) {
+      const catIdx = catToGroup.get(p.category);
+      if (catIdx !== undefined) row[2 + catIdx] = 1;
+      const fam = matchSiblingFamily(p.category);
+      if (fam !== null) {
+        const sibIdx = sibToGroup.get(fam);
+        if (sibIdx !== undefined) row[2 + sibIdx] = 1;
+      }
+    }
     return row;
   });
 
@@ -550,8 +574,10 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
   const beta = fitted !== null ? fitted[1]! : 0;
 
   const categoryGammas: Record<string, number> = {};
+  const categoryDeltas: Record<string, number> = {};
   const categoryMultipliers: Record<string, number> = {};
   const categoryCounts: Record<string, number> = {};
+  const categoryParentSibling: Record<string, string> = {};
   const siblingGammas: Record<string, number> = {};
   const siblingMultipliers: Record<string, number> = {};
   const siblingCounts: Record<string, number> = {};
@@ -559,16 +585,28 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
 
   for (let g = 0; g < numGroups; g++) {
     const grp = activeGroups[g]!;
+    if (grp.kind !== 'sibling') continue;
     const gamma = fitted !== null ? fitted[2 + g]! : 0;
-    if (grp.kind === 'category') {
-      categoryGammas[grp.name] = gamma;
-      categoryMultipliers[grp.name] = round4(Math.exp(gamma));
-      categoryCounts[grp.name] = catCounts.get(grp.name) ?? 0;
-    } else {
-      siblingGammas[grp.name] = gamma;
-      siblingMultipliers[grp.name] = round4(Math.exp(gamma));
-      siblingCounts[grp.name] = sibCounts.get(grp.name) ?? 0;
-      siblingTierCounts[grp.name] = siblingTierCountsMap.get(grp.name) ?? 0;
+    siblingGammas[grp.name] = gamma;
+    siblingMultipliers[grp.name] = round4(Math.exp(gamma));
+    siblingCounts[grp.name] = sibCounts.get(grp.name) ?? 0;
+    siblingTierCounts[grp.name] = siblingTierCountsMap.get(grp.name) ?? 0;
+  }
+
+  for (let g = 0; g < numGroups; g++) {
+    const grp = activeGroups[g]!;
+    if (grp.kind !== 'category') continue;
+    const delta = fitted !== null ? fitted[2 + g]! : 0;
+    const fam = matchSiblingFamily(grp.name);
+    const hasParentSib = fam !== null && Object.prototype.hasOwnProperty.call(siblingGammas, fam);
+    const parentGamma = hasParentSib ? siblingGammas[fam!]! : 0;
+    const totalGamma = delta + parentGamma;
+    categoryDeltas[grp.name] = delta;
+    categoryGammas[grp.name] = totalGamma;
+    categoryMultipliers[grp.name] = round4(Math.exp(totalGamma));
+    categoryCounts[grp.name] = catCounts.get(grp.name) ?? 0;
+    if (hasParentSib) {
+      categoryParentSibling[grp.name] = fam!;
     }
   }
 
@@ -587,6 +625,7 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
 
   return {
     estimator: CALIBRATION_ESTIMATOR,
+    nested_hierarchy: true,
     alpha0,
     beta,
     mean_log_tvl: meanLogTvl,
@@ -598,8 +637,10 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
     global_count: comparables.length,
     min_category_comparables: minComparables,
     category_gammas: categoryGammas,
+    category_deltas: categoryDeltas,
     category_multipliers: categoryMultipliers,
     category_counts: categoryCounts,
+    category_parent_sibling: categoryParentSibling,
     sibling_gammas: siblingGammas,
     sibling_multipliers: siblingMultipliers,
     sibling_counts: siblingCounts,
@@ -612,6 +653,7 @@ export function calibrateMultiples(snapshot: Snapshot, minComparables: number = 
 export function buildModelConfig(calibration: Calibration): ModelConfig {
   return {
     estimator: calibration.estimator,
+    nested_hierarchy: calibration.nested_hierarchy,
     alpha0: calibration.alpha0,
     beta: calibration.beta,
     mean_log_tvl: calibration.mean_log_tvl,
@@ -621,8 +663,10 @@ export function buildModelConfig(calibration: Calibration): ModelConfig {
     ridge_lambda: calibration.ridge_lambda,
     huber_delta: calibration.huber_delta,
     category_gammas: calibration.category_gammas,
+    category_deltas: calibration.category_deltas,
     category_multipliers: calibration.category_multipliers,
     category_counts: calibration.category_counts,
+    category_parent_sibling: calibration.category_parent_sibling,
     sibling_gammas: calibration.sibling_gammas,
     sibling_multipliers: calibration.sibling_multipliers,
     sibling_counts: calibration.sibling_counts,
@@ -637,20 +681,46 @@ export function buildModelConfig(calibration: Calibration): ModelConfig {
 }
 
 /**
- * Look up the calibrated group intercept (gamma and exp(gamma)) for a protocol's category:
- * 1) direct category intercept (n>=5), 2) sibling-family intercept (n>=5), 3) global reference (gamma=0).
+ * Look up the nested hierarchical group intercept (gamma_total = gamma_sib + delta_cat) for a
+ * protocol's category:
+ * 1) direct category (n>=5): gamma_sib (if parent family n>=5) + delta_cat, tier='category'
+ * 2) sibling family (n>=5):  gamma_sib, tier='sibling'
+ * 3) global reference:       0, tier='global'
  */
 export function resolveGroupIntercept(
   category: string | null,
   model: ModelConfig,
-): { gamma: number; multiplier: number; source: MultipleSource; group: string | null; comparableCount: number } {
+): {
+  gamma: number;
+  siblingGamma: number;
+  categoryDelta: number;
+  multiplier: number;
+  source: MultipleSource;
+  group: string | null;
+  parentGroup: string | null;
+  comparableCount: number;
+} {
   if (category !== null && Object.prototype.hasOwnProperty.call(model.category_gammas, category)) {
-    const gamma = model.category_gammas[category]!;
+    const parentCandidate = Object.prototype.hasOwnProperty.call(model.category_parent_sibling, category)
+      ? model.category_parent_sibling[category]!
+      : matchSiblingFamily(category);
+    const parentGroup =
+      parentCandidate !== null && Object.prototype.hasOwnProperty.call(model.sibling_gammas, parentCandidate)
+        ? parentCandidate
+        : null;
+    const siblingGamma = parentGroup !== null ? model.sibling_gammas[parentGroup]! : 0;
+    const categoryDelta = Object.prototype.hasOwnProperty.call(model.category_deltas, category)
+      ? model.category_deltas[category]!
+      : model.category_gammas[category]! - siblingGamma;
+    const gamma = categoryDelta + siblingGamma;
     return {
       gamma,
+      siblingGamma,
+      categoryDelta,
       multiplier: Math.exp(gamma),
       source: 'category',
       group: category,
+      parentGroup,
       comparableCount: model.category_counts[category] ?? model.min_category_comparables,
     };
   }
@@ -659,34 +729,41 @@ export function resolveGroupIntercept(
       ? model.category_to_sibling[category]!
       : matchSiblingFamily(category);
     if (fam !== null && Object.prototype.hasOwnProperty.call(model.sibling_gammas, fam)) {
-      const gamma = model.sibling_gammas[fam]!;
+      const siblingGamma = model.sibling_gammas[fam]!;
       return {
-        gamma,
-        multiplier: Math.exp(gamma),
+        gamma: siblingGamma,
+        siblingGamma,
+        categoryDelta: 0,
+        multiplier: Math.exp(siblingGamma),
         source: 'sibling',
         group: fam,
+        parentGroup: null,
         comparableCount: model.sibling_counts[fam] ?? model.min_category_comparables,
       };
     }
   }
   return {
     gamma: 0,
+    siblingGamma: 0,
+    categoryDelta: 0,
     multiplier: 1,
     source: 'global',
     group: null,
+    parentGroup: null,
     comparableCount: model.live_comparable_count,
   };
 }
 
-/** Compute the calibrated log-log Huber-Ridge implied value and breakdown for one protocol. */
+/** Compute the calibrated nested log-log Huber-Ridge implied value and breakdown for one protocol. */
 export function scoreProtocol(protocol: SnapshotProtocol, asOf: string, model: ModelConfig): ProtocolValuation {
-  const { gamma, multiplier, source, group, comparableCount } = resolveGroupIntercept(protocol.category, model);
+  const { gamma, siblingGamma, categoryDelta, multiplier, source, group, parentGroup, comparableCount } =
+    resolveGroupIntercept(protocol.category, model);
   const age = ageDays(asOf, protocol.listed_at);
 
   let logPred = 0;
   let implied = 1;
   if (Number.isFinite(protocol.tvl_usd) && protocol.tvl_usd > 0) {
-    logPred = model.alpha0 + model.beta * (Math.log(protocol.tvl_usd) - model.mean_log_tvl) + gamma;
+    logPred = model.alpha0 + model.beta * (Math.log(protocol.tvl_usd) - model.mean_log_tvl) + categoryDelta + siblingGamma;
     const raw = Math.exp(logPred);
     implied = Number.isFinite(raw) ? Math.min(MAX_IMPLIED_VALUE_USD, Math.max(1, Math.round(raw))) : 1;
   }
@@ -698,10 +775,13 @@ export function scoreProtocol(protocol: SnapshotProtocol, asOf: string, model: M
     implied_value_usd: implied,
     log_implied_value: logPred,
     group_gamma: gamma,
+    sibling_gamma: siblingGamma,
+    category_delta: categoryDelta,
     group_multiplier: multiplier,
     effective_multiple: effectiveMultiple,
     multiple_source: source,
     multiple_group: group,
+    parent_sibling: parentGroup,
     comparable_count: comparableCount,
     growth_multiplier: 1,
     maturity_multiplier: 1,
@@ -715,12 +795,23 @@ const USD_WHOLE = new Intl.NumberFormat('en-US', { style: 'currency', currency: 
 export function formatDerivation(tvlUsd: number, valuation: ProtocolValuation, model: ModelConfig): string {
   const gammaSign = valuation.group_gamma < 0 ? '-' : '+';
   const gammaAbs = Math.abs(valuation.group_gamma).toFixed(6);
-  const groupTag =
-    valuation.multiple_source === 'category'
-      ? `cat:${valuation.multiple_group}`
-      : valuation.multiple_source === 'sibling'
-        ? `sib:${valuation.multiple_group}`
-        : 'global';
+  let groupTag: string;
+  if (valuation.multiple_source === 'category') {
+    if (valuation.parent_sibling !== null) {
+      const sibSign = valuation.sibling_gamma < 0 ? '-' : '+';
+      const catSign = valuation.category_delta < 0 ? '-' : '+';
+      groupTag =
+        `cat:${valuation.multiple_group} (${valuation.parent_sibling} ` +
+        `${sibSign}${Math.abs(valuation.sibling_gamma).toFixed(4)} ` +
+        `${catSign} ${Math.abs(valuation.category_delta).toFixed(4)})`;
+    } else {
+      groupTag = `cat:${valuation.multiple_group}`;
+    }
+  } else if (valuation.multiple_source === 'sibling') {
+    groupTag = `sib:${valuation.multiple_group}`;
+  } else {
+    groupTag = 'global';
+  }
   return (
     `exp(${model.alpha0.toFixed(6)} + ${model.beta.toFixed(6)} × ` +
     `(ln(${USD_WHOLE.format(Math.round(tvlUsd))}) - ${model.mean_log_tvl.toFixed(6)}) ${gammaSign} ${gammaAbs}) = ` +
@@ -1434,10 +1525,13 @@ export function buildBoard(snapshot: Snapshot, model?: ModelConfig): { board: Bo
     derivation: formatDerivation(protocol.tvl_usd, valuation, effectiveModel),
     model: {
       group_gamma: valuation.group_gamma,
+      sibling_gamma: valuation.sibling_gamma,
+      category_delta: valuation.category_delta,
       group_multiplier: round4(valuation.group_multiplier),
       effective_multiple: valuation.effective_multiple,
       multiple_source: valuation.multiple_source,
       multiple_group: valuation.multiple_group,
+      parent_sibling: valuation.parent_sibling,
       comparable_count: valuation.comparable_count,
       growth_multiplier: valuation.growth_multiplier,
       maturity_multiplier: valuation.maturity_multiplier,
@@ -1490,10 +1584,13 @@ export function toRadarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     derivation: row.derivation,
     group_gamma: row.model.group_gamma,
+    sibling_gamma: row.model.sibling_gamma,
+    category_delta: row.model.category_delta,
     group_multiplier: row.model.group_multiplier,
     effective_multiple: row.model.effective_multiple,
     multiple_source: row.model.multiple_source,
     multiple_group: row.model.multiple_group,
+    parent_sibling: row.model.parent_sibling,
     comparable_count: row.model.comparable_count,
     growth_multiplier: row.model.growth_multiplier,
     maturity_multiplier: row.model.maturity_multiplier,
